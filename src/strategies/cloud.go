@@ -105,25 +105,57 @@ func (s *CloudStrategy) Load(cfg *core.Config) error {
 	// 2. Env Load (Overrides IP or NAME if provided dynamically)
 	loader.LoadCommonFromEnv(cfg)
 
-	// 3. Server Load
+	// 3. Server Load (with background self-healing when config-server is temporarily offline)
 	if s.Client != nil {
 		_ = s.Client.Close()
 		s.Client = nil
 	}
+	isExplicitConfigPath := strings.TrimSpace(os.Getenv("CONFIG_PATH")) != ""
+	isSeedYAML := !isExplicitConfigPath && filepath.Base(fullPath) == "standalone.yaml"
+	applyLocalFileOverrides := func(serverHydrated bool) {
+		if !fileExists {
+			return
+		}
+		if serverHydrated && isSeedYAML {
+			return
+		}
+		if len(fileCaps) > 0 {
+			cfg.Capabilities = core.DeepMerge(cfg.Capabilities, fileCaps)
+		}
+		if fileName != "" && os.Getenv("NAME") == "" {
+			cfg.Common.Name = fileName
+		}
+		if filePublicIP != "" {
+			cfg.Common.PublicIP = filePublicIP
+		}
+	}
+
+	serverHydrated := false
 	var cs core.ConfigServerCap
 	if err := cfg.GetCapability("config_server", &cs); err == nil {
 		addr := fmt.Sprintf("%s:%s", cs.IP, cs.Port)
 		client, err := network.NewClient(addr, cfg)
 		if err == nil {
 			s.Client = client
-			_, err := client.GetConfig()
-			s.Client.Watch() // Start background hot-reloading AFTER initial sync
-			if err == nil {
-				cfg.Logger.Info("Cloud (%s): Loaded configuration from Server", s.Profile)
+			s.Client.Handler.SetOnSyncApplied(func() {
 				hydrateCapabilitiesFromLiveConfig(cfg)
+				applyLocalFileOverrides(true)
+				syncCapabilitiesToLiveConfig(cfg)
+			})
+			if _, syncErr := client.GetConfig(); syncErr == nil {
+				serverHydrated = true
+				cfg.Logger.Info("Cloud (%s): Loaded configuration from Server", s.Profile)
 			} else {
-				cfg.Logger.Warning("Cloud (%s): Failed to load configuration from Server: %v", s.Profile, err)
+				cfg.Logger.Warning("Cloud (%s): Failed to load configuration from Server: %v", s.Profile, syncErr)
 			}
+		} else if s.Profile != "test" {
+			cfg.Logger.Warning("Cloud (%s): Could not connect to Config Server at %s (%v); scheduling background Watch() recovery", s.Profile, addr, err)
+			s.Client = network.NewDisconnectedClient(addr, cfg)
+			s.Client.Handler.SetOnSyncApplied(func() {
+				hydrateCapabilitiesFromLiveConfig(cfg)
+				applyLocalFileOverrides(true)
+				syncCapabilitiesToLiveConfig(cfg)
+			})
 		} else {
 			cfg.Logger.Warning("Cloud (%s): Could not connect to Config Server at %s: %v", s.Profile, addr, err)
 		}
@@ -133,21 +165,8 @@ func (s *CloudStrategy) Load(cfg *core.Config) error {
 
 	// 4. In-Memory File Override (File Wins when an explicit profile YAML exists)
 	// When ResolveConfigPath fell back to standalone.yaml solely as bootstrap seed and
-	// s.Client is connected, preserve server-hydrated capabilities as authoritative.
-	if fileExists {
-		isSeedFallback := s.Client != nil && strings.TrimSpace(os.Getenv("CONFIG_PATH")) == "" && filepath.Base(fullPath) == "standalone.yaml"
-		if !isSeedFallback {
-			if len(fileCaps) > 0 {
-				cfg.Capabilities = core.DeepMerge(cfg.Capabilities, fileCaps)
-			}
-			if fileName != "" && os.Getenv("NAME") == "" {
-				cfg.Common.Name = fileName
-			}
-			if filePublicIP != "" {
-				cfg.Common.PublicIP = filePublicIP
-			}
-		}
-	}
+	// config-server hydrated LiveConfig, preserve server-hydrated capabilities as authoritative.
+	applyLocalFileOverrides(serverHydrated)
 	syncCapabilitiesToLiveConfig(cfg)
 
 	// 5. Integrity Check (Profile-specific)
@@ -178,6 +197,11 @@ func (s *CloudStrategy) Load(cfg *core.Config) error {
 		return fmt.Errorf("cloud strategy (%s): validation failed: %w", s.Profile, err)
 	}
 
+	// 7. Start background hot-reload / self-healing listener after all cold-path checks pass
+	if s.Client != nil {
+		s.Client.Watch()
+	}
+
 	return nil
 }
 
@@ -189,7 +213,7 @@ func (s *CloudStrategy) Sync(cfg *core.Config) error {
 		return nil
 	}
 
-	if s.Client != nil {
+	if s.Client != nil && s.Client.IsConnected() {
 		cfg.Logger.Info("Cloud (%s): Syncing updates to Server...", s.Profile)
 		return s.Client.UpdateConfig(cfg)
 	}
@@ -205,8 +229,8 @@ func (s *CloudStrategy) Set(cfg *core.Config, updates map[string]map[string]stri
 		return nil
 	}
 
-	if s.Client == nil {
-		// Offline fallback when config-server was not reachable at startup
+	if s.Client == nil || !s.Client.IsConnected() {
+		// Offline fallback when config-server is not currently reachable
 		cfg.Set(updates)
 		return nil
 	}
@@ -230,7 +254,7 @@ func (s *CloudStrategy) SetWithOCC(cfg *core.Config, updates map[string]map[stri
 		return fmt.Errorf("cloud strategy (%s): cannot update in read-only mode", s.Profile)
 	}
 
-	if s.Client == nil {
+	if s.Client == nil || !s.Client.IsConnected() {
 		cfg.Set(updates)
 		return nil
 	}
@@ -252,7 +276,7 @@ func (s *CloudStrategy) DeleteKeys(cfg *core.Config, deletions map[string][]stri
 		return fmt.Errorf("cloud strategy (%s): cannot delete in read-only mode", s.Profile)
 	}
 
-	if s.Client == nil {
+	if s.Client == nil || !s.Client.IsConnected() {
 		cfg.Delete(deletions)
 		return nil
 	}
@@ -274,7 +298,7 @@ func (s *CloudStrategy) DeleteKeysWithOCC(cfg *core.Config, deletions map[string
 		return fmt.Errorf("cloud strategy (%s): cannot delete in read-only mode", s.Profile)
 	}
 
-	if s.Client == nil {
+	if s.Client == nil || !s.Client.IsConnected() {
 		cfg.Delete(deletions)
 		return nil
 	}

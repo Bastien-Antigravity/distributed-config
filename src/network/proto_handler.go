@@ -43,6 +43,7 @@ type ConfigProtoHandler struct {
 	onLiveConfUpdate func(map[string]map[string]string)
 	onRegistryUpdate func(map[string][]string)
 	onSyncReceived   func()
+	onSyncApplied    func()
 	onUpdateResult   func(newVersion uint64, err error)
 	onGapDetected    func(expected, received uint64)
 	lastSeenVersion  uint64
@@ -81,6 +82,12 @@ func (h *ConfigProtoHandler) SetOnSyncReceived(cb func()) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.onSyncReceived = cb
+}
+
+func (h *ConfigProtoHandler) SetOnSyncApplied(cb func()) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.onSyncApplied = cb
 }
 
 func (h *ConfigProtoHandler) SetOnGapDetected(cb func(expected, received uint64)) {
@@ -314,8 +321,12 @@ func (h *ConfigProtoHandler) updateLiveConfig(sections map[string]map[string]str
 	h.parentConfig.ReplaceLive(sections)
 
 	h.mu.RLock()
+	syncAppliedCb := h.onSyncApplied
 	liveCb := h.onLiveConfUpdate
 	h.mu.RUnlock()
+	if syncAppliedCb != nil {
+		syncAppliedCb()
+	}
 	if liveCb != nil {
 		liveCb(sections)
 	}

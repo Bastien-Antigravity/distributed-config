@@ -850,6 +850,112 @@ func safesocketClientForTest(addr string, cfg *core.Config) (*network.Client, er
 
 // -----------------------------------------------------------------------------
 
+func TestCloudStrategy_OfflineBootSelfHealsWhenServerComesOnline(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to allocate ephemeral port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+
+	dir := t.TempDir()
+	yamlPath := filepath.Join(dir, "production.yaml")
+	prodYAML := fmt.Sprintf(`
+common:
+  name: "self-healing-service"
+  backoff_initial_ms: 50
+  backoff_max_ms: 200
+capabilities:
+  config_server:
+    ip: "127.0.0.1"
+    port: "%d"
+  log_server:
+    ip: "127.0.0.1"
+    port: "9020"
+`, port)
+	if err := os.WriteFile(yamlPath, []byte(prodYAML), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DOCKER_ENV", "true")
+	t.Setenv("CONFIG_PATH", yamlPath)
+
+	cfg := core.NewDefaultConfig()
+	cfg.Logger = &strategyTestLogger{t: t}
+	strategy := &CloudStrategy{Profile: "production", ReadOnly: false}
+	defer func() { _ = strategy.Close() }()
+
+	// 1. Boot while config-server is offline: Load must succeed with disconnected Watch() client
+	if err := strategy.Load(cfg); err != nil {
+		t.Fatalf("expected CloudStrategy.Load to succeed on offline seed YAML, got: %v", err)
+	}
+	if strategy.GetHandler() == nil {
+		t.Fatal("expected CloudStrategy.GetHandler() to be non-nil for OnLiveConfUpdate registration even when server was offline at boot")
+	}
+
+	liveUpdateCh := make(chan map[string]map[string]string, 1)
+	strategy.GetHandler().SetOnLiveConfUpdate(func(m map[string]map[string]string) {
+		select {
+		case liveUpdateCh <- m:
+		default:
+		}
+	})
+
+	// 2. Start config-server AFTER service boot and verify automatic GET_SYNC + callback firing
+	serverSock, err := safesocket.CreateHybrid("tcp-hello", addr, "", "server", false)
+	if err != nil {
+		t.Fatalf("failed to create late config-server socket: %v", err)
+	}
+	defer func() { _ = serverSock.Close() }()
+
+	if err := serverSock.Listen(); err != nil {
+		t.Fatalf("failed to listen on late config-server socket: %v", err)
+	}
+
+	go func() {
+		conn, err := serverSock.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		reqData, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		reqMsg := &pb.ConfigMsg{}
+		if err := proto.Unmarshal(reqData, reqMsg); err != nil || reqMsg.Command != pb.ConfigMsg_GET_SYNC {
+			return
+		}
+
+		snap, _ := json.Marshal(map[string]map[string]string{
+			"dynamic_feature": {"mode": "recovered"},
+		})
+		resp, _ := proto.Marshal(&pb.ConfigMsg{
+			Command: pb.ConfigMsg_GET_SYNC,
+			Payload: snap,
+			Version: 7,
+		})
+		_, _ = conn.Write(resp)
+		time.Sleep(200 * time.Millisecond)
+	}()
+
+	select {
+	case <-liveUpdateCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for background Watch() recovery to hydrate LiveConfig")
+	}
+
+	if got := cfg.Get("dynamic_feature", "mode"); got != "recovered" {
+		t.Fatalf("expected recovered dynamic_feature.mode='recovered', got %q", got)
+	}
+	if got := cfg.Get("log_server", "port"); got != "9020" {
+		t.Fatalf("expected local capability log_server.port='9020' preserved across sync, got %q", got)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
 type strategyTestLogger struct {
 	t *testing.T
 }

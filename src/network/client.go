@@ -44,8 +44,9 @@ type Client struct {
 
 // -----------------------------------------------------------------------------
 
-// NewClient creates a new Config Client and connects to the server.
-func NewClient(addr string, config *core.Config) (*Client, error) {
+// NewDisconnectedClient initializes a Config Client ready for background Watch() recovery
+// without requiring an immediate open TCP socket on cold startup.
+func NewDisconnectedClient(addr string, config *core.Config) *Client {
 	h := NewConfigHandler("ClientHandler", config)
 
 	c := &Client{
@@ -62,6 +63,14 @@ func NewClient(addr string, config *core.Config) (*Client, error) {
 		}()
 	})
 
+	return c
+}
+
+// -----------------------------------------------------------------------------
+
+// NewClient creates a new Config Client and connects to the server.
+func NewClient(addr string, config *core.Config) (*Client, error) {
+	c := NewDisconnectedClient(addr, config)
 	if err := c.connect(); err != nil {
 		return nil, err
 	}
@@ -70,7 +79,7 @@ func NewClient(addr string, config *core.Config) (*Client, error) {
 
 // -----------------------------------------------------------------------------
 
-// connect establishes the connection and acts the handshake.
+// connect establishes the connection and completes the tcp-hello handshake with hybrid timeouts.
 func (c *Client) connect() error {
 	// 1. Determine Identity from Config
 	identity := c.Handler.parentConfig.Common.Name
@@ -81,18 +90,15 @@ func (c *Client) connect() error {
 	// 2. Build Profile String (syntax: profile:identity)
 	profile := fmt.Sprintf("tcp-hello:%s", identity)
 
-	// 3. Determine Public IP for binding
+	// 3. Determine Public IP for handshake identity metadata
 	publicIP := c.Handler.parentConfig.Common.PublicIP
 	if publicIP == "" {
 		publicIP = "127.0.0.1"
 	}
 
-	client, err := safesocket.CreateWithConfig(profile, c.addr, safesocket.SocketConfig{
-		PublicIP: publicIP,
-		Deadline: 30 * time.Second,
-	}, "client", false)
+	client, err := safesocket.CreateHybrid(profile, c.addr, publicIP, "client", false)
 	if err != nil {
-		c.Handler.parentConfig.Logger.Error("Mock: Failed to create socket to %s (using safe-socket)", c.addr)
+		c.Handler.parentConfig.Logger.Error("Client: Failed to create socket to %s (using safe-socket): %v", c.addr, err)
 		return err
 	}
 
