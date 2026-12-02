@@ -22,6 +22,6 @@ message ConfigMsg {
     // This removes the need for infinite Protobuf model coupling.
     bytes Payload = 2;
 
-    // Internal version or heartbeat-prevention field
-    int32 Version = 3;
+    // Internal monotonic revision or heartbeat-prevention field
+    uint64 Version = 3;
 }

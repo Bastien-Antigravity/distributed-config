@@ -91,8 +91,8 @@ type ConfigMsg struct {
 	// JSON encoded payload representing either the ConfigMap or the ServiceRegistry.
 	// This removes the need for infinite Protobuf model coupling.
 	Payload []byte `protobuf:"bytes,2,opt,name=Payload,proto3" json:"Payload,omitempty"`
-	// Internal version or heartbeat-prevention field
-	Version       int32 `protobuf:"varint,3,opt,name=Version,proto3" json:"Version,omitempty"`
+	// Internal monotonic revision or heartbeat-prevention field
+	Version       uint64 `protobuf:"varint,3,opt,name=Version,proto3" json:"Version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -141,7 +141,7 @@ func (x *ConfigMsg) GetPayload() []byte {
 	return nil
 }
 
-func (x *ConfigMsg) GetVersion() int32 {
+func (x *ConfigMsg) GetVersion() uint64 {
 	if x != nil {
 		return x.Version
 	}
@@ -156,7 +156,7 @@ const file_config_proto_rawDesc = "" +
 	"\tConfigMsg\x12/\n" +
 	"\aCommand\x18\x01 \x01(\x0e2\x15.config.ConfigMsg.CmdR\aCommand\x12\x18\n" +
 	"\aPayload\x18\x02 \x01(\fR\aPayload\x12\x18\n" +
-	"\aVersion\x18\x03 \x01(\x05R\aVersion\"\x84\x01\n" +
+	"\aVersion\x18\x03 \x01(\x04R\aVersion\"\x84\x01\n" +
 	"\x03Cmd\x12\f\n" +
 	"\bGET_SYNC\x10\x00\x12\f\n" +
 	"\bPUT_SYNC\x10\x01\x12\x12\n" +

@@ -20,7 +20,7 @@ tags:
   - *Action*: Re-introduce empty skeleton generation via an explicit CLI command (e.g., `config-tool init` or `config-cli init --profile <name>`) or an opt-in bootstrap utility rather than implicit runtime file creation on missing configuration.
 
 ## 🏗️ Architecture & Reliability (Audit Action Items)
-- [ ] **Upgrade `ConfigMsg.Version` from `int32` to `uint64` across `distributed-config` & `config-server`**: Currently guarded with `math.MaxInt32` overflow check in `HandleOutgoingWithVersion` until synchronized across protobuf schemas.
+- [x] **Upgrade `ConfigMsg.Version` from `int32` to `uint64` across `distributed-config` & `config-server`**: Synchronized `config.proto` (`uint64 Version = 3`), `ConfigProtoHandler`, `config-server/src/core/request_handler.go`, and `config-server/src/server/server.go`.
 
 ## ✅ Completed
 - [x] **Native `core.Config.Local` Decoding & Single-Pass `ApplyFileOverride` (`src/core/config.go`, `src/loader/loader.go`, `src/facade/config_facade.go`)**: Added `Local` field and deep-merge support to `core.Config`/`LoadYAML`, eliminating duplicate YAML parsing in `ApplyFileOverride`.

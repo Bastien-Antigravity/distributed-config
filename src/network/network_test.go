@@ -347,7 +347,7 @@ func TestNetworkProtoHandler(t *testing.T) {
 		}
 
 		// Send stale version 4 and duplicate version 5 -> both must be ignored
-		for _, staleVer := range []int32{4, 5} {
+		for _, staleVer := range []uint64{4, 5} {
 			pStale, _ := json.Marshal(map[string]map[string]string{"SEC": {"KEY": "STALE"}})
 			mStale, _ := proto.Marshal(&pb.ConfigMsg{
 				Command: pb.ConfigMsg_BROADCAST_SYNC,
@@ -418,11 +418,19 @@ func TestNetworkProtoHandler(t *testing.T) {
 		}
 	})
 
-	t.Run("TestOutgoingVersionOverflowRejected", func(t *testing.T) {
-		h := NewConfigHandler("OverflowHandler", config)
-		_, err := h.HandleOutgoingWithVersion(pb.ConfigMsg_PUT_SYNC, map[string]map[string]string{"S": {"K": "V"}}, uint64(math.MaxInt32)+1)
-		if err == nil {
-			t.Fatal("Expected error when outgoing version exceeds protobuf int32 maximum")
+	t.Run("TestOutgoingLargeUint64VersionSupported", func(t *testing.T) {
+		h := NewConfigHandler("Uint64VersionHandler", config)
+		largeVer := uint64(math.MaxInt32) + 1
+		wireBytes, err := h.HandleOutgoingWithVersion(pb.ConfigMsg_PUT_SYNC, map[string]map[string]string{"S": {"K": "V"}}, largeVer)
+		if err != nil {
+			t.Fatalf("Expected uint64 version > MaxInt32 to encode cleanly, got error: %v", err)
+		}
+		var decoded pb.ConfigMsg
+		if err := proto.Unmarshal(wireBytes, &decoded); err != nil {
+			t.Fatalf("proto.Unmarshal failed: %v", err)
+		}
+		if decoded.Version != largeVer {
+			t.Fatalf("Expected decoded uint64 Version %d, got %d", largeVer, decoded.Version)
 		}
 	})
 

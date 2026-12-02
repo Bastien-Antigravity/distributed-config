@@ -16,6 +16,7 @@ package network
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 
 	"github.com/Bastien-Antigravity/distributed-config/src/core"
@@ -167,5 +168,55 @@ func TestProtoHandler_ServerRestartResetAndAckDedup(t *testing.T) {
 	}
 	if liveCount != beforeLive+1 {
 		t.Fatalf("Expected exactly one onLiveConfUpdate for ACK+duplicate BROADCAST, got %d -> %d", beforeLive, liveCount)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestConfigProtoHandler_LargeUint64VersionRoundTrip(t *testing.T) {
+	cfg := &core.Config{}
+	cfg.Set(map[string]map[string]string{})
+	handler := NewConfigHandler("uint64-test", cfg)
+
+	largeVer := uint64(math.MaxInt32) + 5000
+	wireBytes, err := handler.HandleOutgoingWithVersion(pb.ConfigMsg_PUT_SYNC, map[string]map[string]string{"app": {"k": "v"}}, largeVer)
+	if err != nil {
+		t.Fatalf("HandleOutgoingWithVersion failed for uint64 > MaxInt32: %v", err)
+	}
+
+	var decoded pb.ConfigMsg
+	if err := proto.Unmarshal(wireBytes, &decoded); err != nil {
+		t.Fatalf("proto.Unmarshal failed: %v", err)
+	}
+	if decoded.Version != largeVer {
+		t.Fatalf("expected encoded Version %d, got %d", largeVer, decoded.Version)
+	}
+
+	bcastPayload, _ := json.Marshal(map[string]map[string]string{"app": {"k": "v"}})
+	bcastWire, err := proto.Marshal(&pb.ConfigMsg{
+		Command: pb.ConfigMsg_BROADCAST_SYNC,
+		Payload: bcastPayload,
+		Version: largeVer,
+	})
+	if err != nil {
+		t.Fatalf("marshal broadcast failed: %v", err)
+	}
+	if err := handler.HandleIncoming(bcastWire); err != nil {
+		t.Fatalf("HandleIncoming(BROADCAST_SYNC uint64) failed: %v", err)
+	}
+	if handler.GetLastSeenVersion() != largeVer {
+		t.Fatalf("expected lastSeenVersion %d, got %d", largeVer, handler.GetLastSeenVersion())
+	}
+
+	nextVer := largeVer + 1
+	ackWire, _ := proto.Marshal(&pb.ConfigMsg{
+		Command: pb.ConfigMsg_ACK,
+		Version: nextVer,
+	})
+	if err := handler.HandleIncoming(ackWire); err != nil {
+		t.Fatalf("HandleIncoming(ACK uint64) failed: %v", err)
+	}
+	if handler.GetLastSeenVersion() != nextVer {
+		t.Fatalf("expected lastSeenVersion %d after ACK, got %d", nextVer, handler.GetLastSeenVersion())
 	}
 }

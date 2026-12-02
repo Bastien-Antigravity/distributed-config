@@ -19,7 +19,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 	"sync"
 
@@ -122,10 +121,6 @@ func (h *ConfigProtoHandler) HandleOutgoing(cmd pb.ConfigMsg_Cmd, payload interf
 // -----------------------------------------------------------------------------
 
 func (h *ConfigProtoHandler) HandleOutgoingWithVersion(cmd pb.ConfigMsg_Cmd, payload interface{}, version uint64) ([]byte, error) {
-	if version > math.MaxInt32 {
-		return nil, fmt.Errorf("version %d exceeds protobuf int32 maximum", version)
-	}
-
 	var payloadBytes []byte
 	var err error
 
@@ -151,7 +146,7 @@ func (h *ConfigProtoHandler) HandleOutgoingWithVersion(cmd pb.ConfigMsg_Cmd, pay
 	msg := &pb.ConfigMsg{
 		Command: cmd,
 		Payload: payloadBytes,
-		Version: int32(version),
+		Version: version,
 	}
 	return proto.Marshal(msg)
 }
@@ -174,7 +169,7 @@ func (h *ConfigProtoHandler) HandleIncoming(dataSer []byte) error {
 
 		// Monotonic version verification & sequence gap detection
 		if msg.Version > 0 {
-			incomingVer := uint64(msg.Version)
+			incomingVer := msg.Version
 			h.mu.Lock()
 			if h.lastSeenVersion > 0 && incomingVer <= h.lastSeenVersion {
 				if incomingVer == h.lastAckedVersion {
@@ -233,9 +228,9 @@ func (h *ConfigProtoHandler) HandleIncoming(dataSer []byte) error {
 	case pb.ConfigMsg_ACK:
 		if msg.Version > 0 {
 			h.mu.Lock()
-			if uint64(msg.Version) > h.lastSeenVersion {
-				h.lastSeenVersion = uint64(msg.Version)
-				h.lastAckedVersion = uint64(msg.Version)
+			if msg.Version > h.lastSeenVersion {
+				h.lastSeenVersion = msg.Version
+				h.lastAckedVersion = msg.Version
 				if h.parentConfig != nil {
 					h.parentConfig.SetVersion(h.lastSeenVersion)
 				}
@@ -246,7 +241,7 @@ func (h *ConfigProtoHandler) HandleIncoming(dataSer []byte) error {
 		updateCb := h.onUpdateResult
 		h.mu.RUnlock()
 		if updateCb != nil {
-			updateCb(uint64(msg.Version), nil)
+			updateCb(msg.Version, nil)
 		}
 
 	case pb.ConfigMsg_GET_SYNC, pb.ConfigMsg_FULL_REFRESH: // Added direct sync support
@@ -255,7 +250,7 @@ func (h *ConfigProtoHandler) HandleIncoming(dataSer []byte) error {
 			return fmt.Errorf("failed to decode GET_SYNC/FULL_REFRESH JSON payload: %w", err)
 		}
 		if msg.Version > 0 {
-			incomingVer := uint64(msg.Version)
+			incomingVer := msg.Version
 			h.mu.Lock()
 			if h.lastSeenVersion > 0 && incomingVer < h.lastSeenVersion {
 				syncCb := h.onSyncReceived
@@ -290,8 +285,8 @@ func (h *ConfigProtoHandler) HandleIncoming(dataSer []byte) error {
 		}
 		if msg.Version > 0 {
 			h.mu.Lock()
-			if uint64(msg.Version) > h.lastSeenVersion {
-				h.lastSeenVersion = uint64(msg.Version)
+			if msg.Version > h.lastSeenVersion {
+				h.lastSeenVersion = msg.Version
 				if h.parentConfig != nil {
 					h.parentConfig.SetVersion(h.lastSeenVersion)
 				}
@@ -302,7 +297,7 @@ func (h *ConfigProtoHandler) HandleIncoming(dataSer []byte) error {
 		updateCb := h.onUpdateResult
 		h.mu.RUnlock()
 		if updateCb != nil {
-			updateCb(uint64(msg.Version), err)
+			updateCb(msg.Version, err)
 		}
 		return err
 
