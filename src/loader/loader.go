@@ -17,10 +17,13 @@ package loader
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 
 	models "github.com/Bastien-Antigravity/distributed-config/src/core"
+	"github.com/Bastien-Antigravity/distributed-config/src/secret"
+
 	"gopkg.in/yaml.v3"
 )
 
@@ -39,6 +42,9 @@ func LoadConfigFromFile(config *models.Config, filePath string) error {
 	}
 	err := LoadYAML(filePath, config)
 	if err == nil {
+		if svcName := strings.TrimSpace(config.Common.Name); svcName != "" {
+			secret.SetDefaultServiceName(svcName)
+		}
 		config.Logger.Info("Config Loaded from File: %s", filePath)
 		loadPublicKey(config)
 	}
@@ -47,20 +53,37 @@ func LoadConfigFromFile(config *models.Config, filePath string) error {
 
 // -----------------------------------------------------------------------------
 
-// loadPublicKey attempts to find and load public.pem into Common.PublicKey
+// loadPublicKey attempts to find and load the service or fleet public key into Common.PublicKey.
 func loadPublicKey(config *models.Config) {
-	// 1. Check ENV
-	path := os.Getenv("BASTIEN_PUBLIC_KEY_PATH")
+	// 1. Check explicit ENV override
+	path := strings.TrimSpace(os.Getenv("BASTIEN_PUBLIC_KEY_PATH"))
 	if path == "" {
-		// 2. Check standard production path
+		// 2. Check per-service scoped public key (<BASTIEN_PUBLIC_KEYS_DIR:-/etc/bastien/pubkeys>/<slug>.pub)
+		if svcName := strings.TrimSpace(config.Common.Name); svcName != "" {
+			pubDir := strings.TrimSpace(os.Getenv("BASTIEN_PUBLIC_KEYS_DIR"))
+			if pubDir == "" {
+				pubDir = "/etc/bastien/pubkeys"
+			}
+			slug := strings.ReplaceAll(strings.ToLower(svcName), "_", "-")
+			for _, ext := range []string{".pub", ".pem"} {
+				cand := filepath.Join(pubDir, slug+ext)
+				if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+					path = cand
+					break
+				}
+			}
+		}
+	}
+	if path == "" {
+		// 3. Check standard production path
 		path = "/etc/bastien/public.pem"
 		if _, err := os.Stat(path); os.IsNotExist(err) {
-			// 3. Local fallback
+			// 4. Local fallback
 			path = "./public.pem"
 		}
 	}
 
-	if _, err := os.Stat(path); err == nil {
+	if info, err := os.Stat(path); err == nil && !info.IsDir() {
 		content, err := os.ReadFile(path)
 		if err == nil {
 			config.Common.PublicKey = strings.TrimSpace(string(content))
@@ -68,8 +91,6 @@ func loadPublicKey(config *models.Config) {
 		}
 	}
 }
-
-// -----------------------------------------------------------------------------
 
 // -----------------------------------------------------------------------------
 
@@ -88,6 +109,9 @@ func LoadConfigFromFileSafe(config *models.Config, filePath string) error {
 
 	err := LoadYAML(filePath, config)
 	if err == nil {
+		if svcName := strings.TrimSpace(config.Common.Name); svcName != "" {
+			secret.SetDefaultServiceName(svcName)
+		}
 		loadPublicKey(config)
 	}
 	return err

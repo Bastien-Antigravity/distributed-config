@@ -29,12 +29,19 @@ import (
 func isolateSystemPrivateKey(t *testing.T) {
 	t.Helper()
 	prev := defaultSystemPrivateKeyPath
+	prevKeysDir := defaultKeysDir
 	defaultSystemPrivateKeyPath = filepath.Join(t.TempDir(), "nonexistent-system-private.pem")
+	defaultKeysDir = filepath.Join(t.TempDir(), "nonexistent-keys-dir")
 	t.Setenv("BASTIEN_PRIVATE_KEY", "")
 	t.Setenv("BASTIEN_PRIVATE_KEY_PATH", "")
+	t.Setenv("BASTIEN_KEYS_DIR", "")
+	t.Setenv("BASTIEN_SERVICE_NAME", "")
+	SetDefaultServiceName("")
 	ResetKeyCache()
 	t.Cleanup(func() {
 		defaultSystemPrivateKeyPath = prev
+		defaultKeysDir = prevKeysDir
+		SetDefaultServiceName("")
 		ResetKeyCache()
 	})
 }
@@ -262,5 +269,169 @@ func TestPrivateKeyLookupPrecedence(t *testing.T) {
 	}
 	if _, err := Decrypt(localCipher); err == nil {
 		t.Fatal("Expected localCipher not to decrypt when system key takes precedence")
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestVolatileEncryptDecrypt_PKIXAndPKCS1(t *testing.T) {
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pkixPubBytes, err := x509.MarshalPKIXPublicKey(&privKey.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkixPubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pkixPubBytes}))
+	pkcs1PubPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: x509.MarshalPKCS1PublicKey(&privKey.PublicKey)}))
+
+	pkcs1PrivPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(privKey)}))
+	pkcs8PrivBytes, err := x509.MarshalPKCS8PrivateKey(privKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkcs8PrivPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8PrivBytes}))
+
+	encPKIX, err := EncryptVolatile("volatile-secret-pkix", pkixPubPEM)
+	if err != nil {
+		t.Fatalf("EncryptVolatile PKIX failed: %v", err)
+	}
+	decPKCS1, err := DecryptWithPrivateKeyPEM(encPKIX, pkcs1PrivPEM)
+	if err != nil || decPKCS1 != "volatile-secret-pkix" {
+		t.Fatalf("DecryptWithPrivateKeyPEM PKCS1 failed: got %q err=%v", decPKCS1, err)
+	}
+
+	encPKCS1, err := EncryptVolatile("volatile-secret-pkcs1", pkcs1PubPEM)
+	if err != nil {
+		t.Fatalf("EncryptVolatile PKCS1 failed: %v", err)
+	}
+	decPKCS8, err := DecryptWithPrivateKeyPEM(encPKCS1, pkcs8PrivPEM)
+	if err != nil || decPKCS8 != "volatile-secret-pkcs1" {
+		t.Fatalf("DecryptWithPrivateKeyPEM PKCS8 failed: got %q err=%v", decPKCS8, err)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestGenerateEphemeralKeyPairPEM_RoundTrip(t *testing.T) {
+	pubPEM, privPEM, err := GenerateEphemeralKeyPairPEM(0)
+	if err != nil {
+		t.Fatalf("GenerateEphemeralKeyPairPEM(0) failed: %v", err)
+	}
+	enc, err := EncryptVolatile("ephemeral-roundtrip-token", pubPEM)
+	if err != nil {
+		t.Fatalf("EncryptVolatile failed: %v", err)
+	}
+	dec, err := DecryptWithPrivateKeyPEM(enc, privPEM)
+	if err != nil || dec != "ephemeral-roundtrip-token" {
+		t.Fatalf("round-trip failed: got %q err=%v", dec, err)
+	}
+	if _, _, err := GenerateEphemeralKeyPairPEM(1024); err == nil {
+		t.Fatal("expected error for unsupported 1024-bit RSA size")
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestDecryptWithPrivateKeyPEM_DoesNotMutateKeyCache(t *testing.T) {
+	isolateSystemPrivateKey(t)
+	pubPEM, privPEM, err := GenerateEphemeralKeyPairPEM(2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := EncryptVolatile("no-cache-pollution", pubPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := DecryptWithPrivateKeyPEM(enc, privPEM)
+	if err != nil || dec != "no-cache-pollution" {
+		t.Fatalf("volatile decrypt failed: got %q err=%v", dec, err)
+	}
+	keyCacheMu.RLock()
+	cached := cachedKey
+	keyCacheMu.RUnlock()
+	if cached != nil {
+		t.Fatal("DecryptWithPrivateKeyPEM must not populate or mutate global cachedKey")
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestScopedServicePrivateKeyIsolation(t *testing.T) {
+	isolateSystemPrivateKey(t)
+
+	keysDir := t.TempDir()
+	t.Setenv("BASTIEN_KEYS_DIR", keysDir)
+
+	notifPub, notifPriv, err := GenerateEphemeralKeyPairPEM(2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	telePub, telePriv, err := GenerateEphemeralKeyPairPEM(2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyPub, legacyPriv, err := GenerateEphemeralKeyPairPEM(2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(keysDir, "notif-server.pem"), []byte(notifPriv), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keysDir, "tele-remote.pem"), []byte(telePriv), 0600); err != nil {
+		t.Fatal(err)
+	}
+	legacyPath := filepath.Join(t.TempDir(), "legacy-private.pem")
+	if err := os.WriteFile(legacyPath, []byte(legacyPriv), 0600); err != nil {
+		t.Fatal(err)
+	}
+	defaultSystemPrivateKeyPath = legacyPath
+
+	notifCipher, err := Encrypt("notif-bot-secret", notifPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	teleCipher, err := Encrypt("tele-bot-secret", telePub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyCipher, err := Encrypt("legacy-shared-secret", legacyPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. notif-server decrypts its own scoped ciphertext.
+	gotNotif, err := DecryptForService(notifCipher, "notif-server")
+	if err != nil || gotNotif != "notif-bot-secret" {
+		t.Fatalf("expected notif-server scoped decrypt success, got %q (err=%v)", gotNotif, err)
+	}
+
+	// 2. Underscore capability slug also resolves hyphenated notif-server.pem.
+	gotNotifUnder, err := DecryptForService(notifCipher, "notif_server")
+	if err != nil || gotNotifUnder != "notif-bot-secret" {
+		t.Fatalf("expected notif_server alias decrypt success, got %q (err=%v)", gotNotifUnder, err)
+	}
+
+	// 3. Cross-service isolation: notif-server MUST NOT decrypt tele-remote ciphertext or legacy ciphertext.
+	if _, err := DecryptForService(teleCipher, "notif-server"); err == nil {
+		t.Fatal("expected notif-server to fail decrypting tele-remote ciphertext")
+	}
+	if _, err := DecryptForService(legacyCipher, "notif-server"); err == nil {
+		t.Fatal("expected notif-server with scoped key to fail fast on legacy ciphertext (zero silent fallback)")
+	}
+
+	// 4. tele-remote decrypts its own scoped ciphertext.
+	gotTele, err := DecryptForService(teleCipher, "tele-remote")
+	if err != nil || gotTele != "tele-bot-secret" {
+		t.Fatalf("expected tele-remote scoped decrypt success, got %q (err=%v)", gotTele, err)
+	}
+
+	// 5. Service without a dedicated <service>.pem still falls back cleanly to legacy private.pem.
+	gotLegacy, err := DecryptForService(legacyCipher, "unscoped-service")
+	if err != nil || gotLegacy != "legacy-shared-secret" {
+		t.Fatalf("expected legacy fallback for unscoped-service, got %q (err=%v)", gotLegacy, err)
 	}
 }

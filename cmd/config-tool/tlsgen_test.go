@@ -234,3 +234,191 @@ func TestKeygen_PermissionsAndRoundTrip(t *testing.T) {
 		t.Fatalf("expected 'super-secret-value', got %q", dec)
 	}
 }
+
+func TestTLSGen_SPIFFEURIAndExternalCADir(t *testing.T) {
+	caDir := t.TempDir()
+	bundleTLS := t.TempDir()
+
+	caCertPath, _, _, err := generateFleetCA(caDir, 0, false)
+	if err != nil {
+		t.Fatalf("generateFleetCA failed: %v", err)
+	}
+
+	leafCertPath, leafKeyPath, created, err := generateServiceCertWithOptions(
+		bundleTLS,
+		caDir,
+		"notif-server",
+		"obsidian-brain",
+		"node-b.mesh",
+		[]string{"100.64.0.22"},
+		0,
+		false,
+	)
+	if err != nil {
+		t.Fatalf("generateServiceCertWithOptions failed: %v", err)
+	}
+	if !created {
+		t.Fatalf("expected created=true for new node leaf certificate")
+	}
+
+	// Verify ca.crt was copied into bundleTLS and ca.key was NEVER copied.
+	copiedCAPath := bundleTLS + "/ca.crt"
+	if !fileExists(copiedCAPath) {
+		t.Fatalf("expected ca.crt copied to %s", copiedCAPath)
+	}
+	if fileExists(bundleTLS + "/ca.key") {
+		t.Fatalf("SECURITY VIOLATION: ca.key must NEVER be written to bundle dir %s", bundleTLS)
+	}
+	if info, statErr := os.Stat(leafKeyPath); statErr != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("expected mode 0600 on %s, got err=%v", leafKeyPath, statErr)
+	}
+
+	leafCert := mustReadCert(t, leafCertPath)
+	expectedSPIFFE := "spiffe://bastien-antigravity/ns/obsidian-brain/sa/notif-server/node/node-b.mesh"
+	foundSPIFFE := false
+	for _, u := range leafCert.URIs {
+		if u.String() == expectedSPIFFE {
+			foundSPIFFE = true
+			break
+		}
+	}
+	if !foundSPIFFE {
+		t.Fatalf("expected SPIFFE URI SAN %q, got %v", expectedSPIFFE, leafCert.URIs)
+	}
+
+	caCert := mustReadCert(t, caCertPath)
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
+	for _, host := range []string{"100.64.0.22", "node-b.mesh", "notif-server"} {
+		if _, err := leafCert.Verify(x509.VerifyOptions{
+			Roots:       roots,
+			DNSName:     host,
+			CurrentTime: time.Now(),
+			KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}); err != nil {
+			t.Fatalf("leaf verification failed for host %q: %v", host, err)
+		}
+	}
+}
+
+func TestKeygen_PerServiceIsolation(t *testing.T) {
+	privDir := t.TempDir()
+	pubDir := t.TempDir()
+
+	p1, pub1, created1, err := generateServiceRSAKeyPair(privDir, pubDir, "notif-server", false)
+	if err != nil || !created1 {
+		t.Fatalf("generateServiceRSAKeyPair(notif-server) failed: created=%v err=%v", created1, err)
+	}
+	p2, pub2, created2, err := generateServiceRSAKeyPair(privDir, pubDir, "tele-remote", false)
+	if err != nil || !created2 {
+		t.Fatalf("generateServiceRSAKeyPair(tele-remote) failed: created=%v err=%v", created2, err)
+	}
+
+	// Verify idempotency when force=false
+	_, _, createdAgain, err := generateServiceRSAKeyPair(privDir, pubDir, "notif-server", false)
+	if err != nil || createdAgain {
+		t.Fatalf("expected idempotent created=false on repeat call, got created=%v err=%v", createdAgain, err)
+	}
+
+	for _, privPath := range []string{p1, p2} {
+		info, statErr := os.Stat(privPath)
+		if statErr != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("expected mode 0600 on %s, got err=%v", privPath, statErr)
+		}
+	}
+
+	k1 := mustReadRSAPrivateKey(t, p1)
+	k2 := mustReadRSAPrivateKey(t, p2)
+	if k1.N.Cmp(k2.N) == 0 {
+		t.Fatal("expected distinct RSA moduli between notif-server and tele-remote")
+	}
+
+	pub1Bytes, err := os.ReadFile(pub1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub2Bytes, err := os.ReadFile(pub2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("BASTIEN_PRIVATE_KEY", "")
+	t.Setenv("BASTIEN_PRIVATE_KEY_PATH", "")
+	t.Setenv("BASTIEN_KEYS_DIR", privDir)
+	secret.ResetKeyCache()
+	defer secret.ResetKeyCache()
+
+	c1, err := secret.Encrypt("notif-secret", string(pub1Bytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := secret.Encrypt("tele-secret", string(pub2Bytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got1, err := secret.DecryptForService(c1, "notif-server")
+	if err != nil || got1 != "notif-secret" {
+		t.Fatalf("expected notif-server decrypt, got %q (err=%v)", got1, err)
+	}
+	if _, err := secret.DecryptForService(c2, "notif-server"); err == nil {
+		t.Fatal("expected notif-server to reject tele-remote ciphertext")
+	}
+}
+
+func TestTLSGen_DataPlaneServiceSANs(t *testing.T) {
+	dir := t.TempDir()
+	caCertPath, _, _, err := generateFleetCA(dir, 0, false)
+	if err != nil {
+		t.Fatalf("generateFleetCA failed: %v", err)
+	}
+	caCert := mustReadCert(t, caCertPath)
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
+
+	cases := []struct {
+		service string
+		hosts   []string
+		spiffe  string
+	}{
+		{
+			service: "nats-server",
+			hosts:   []string{"nats-server", "nats", "nats-server-docker", "nats-server-prod", "nats-server-local", "localhost", "127.0.0.1", "127.0.0.2"},
+			spiffe:  "spiffe://bastien-antigravity/ns/obsidian-brain/sa/nats-server/node/local",
+		},
+		{
+			service: "timescale-db",
+			hosts:   []string{"timescale-db", "timescale_db", "rag-db", "rag-db-docker", "rag-db-prod", "rag-db-local", "localhost", "127.0.0.1", "127.0.0.2"},
+			spiffe:  "spiffe://bastien-antigravity/ns/obsidian-brain/sa/timescale-db/node/local",
+		},
+	}
+
+	for _, tc := range cases {
+		certPath, _, created, err := generateServiceCert(dir, tc.service, nil, 0, false)
+		if err != nil || !created {
+			t.Fatalf("generateServiceCert(%s) failed: created=%v err=%v", tc.service, created, err)
+		}
+		cert := mustReadCert(t, certPath)
+		for _, usage := range []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth} {
+			for _, host := range tc.hosts {
+				if _, verifyErr := cert.Verify(x509.VerifyOptions{
+					Roots:       roots,
+					DNSName:     host,
+					CurrentTime: time.Now(),
+					KeyUsages:   []x509.ExtKeyUsage{usage},
+				}); verifyErr != nil {
+					t.Fatalf("%s failed x509 verify for host=%q usage=%v: %v", tc.service, host, usage, verifyErr)
+				}
+			}
+		}
+		foundSPIFFE := false
+		for _, u := range cert.URIs {
+			if u.String() == tc.spiffe {
+				foundSPIFFE = true
+				break
+			}
+		}
+		if !foundSPIFFE {
+			t.Fatalf("%s missing expected SPIFFE URI SAN %q; got %v", tc.service, tc.spiffe, cert.URIs)
+		}
+	}
+}

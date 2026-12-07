@@ -17,6 +17,7 @@ package network
 import (
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,6 +26,7 @@ import (
 	pb "github.com/Bastien-Antigravity/distributed-config/src/schemas"
 
 	safesocket "github.com/Bastien-Antigravity/safe-socket"
+	safesocket_models "github.com/Bastien-Antigravity/safe-socket/src/models"
 )
 
 // -----------------------------------------------------------------------------
@@ -79,7 +81,7 @@ func NewClient(addr string, config *core.Config) (*Client, error) {
 
 // -----------------------------------------------------------------------------
 
-// connect establishes the connection and completes the tcp-hello handshake with hybrid timeouts.
+// connect establishes the connection and completes the auto-hello handshake (tcp-hello local, tls-hello remote).
 func (c *Client) connect() error {
 	// 1. Determine Identity from Config
 	identity := c.Handler.parentConfig.Common.Name
@@ -88,7 +90,7 @@ func (c *Client) connect() error {
 	}
 
 	// 2. Build Profile String (syntax: profile:identity)
-	profile := fmt.Sprintf("tcp-hello:%s", identity)
+	profile := fmt.Sprintf("auto-hello:%s", identity)
 
 	// 3. Determine Public IP for handshake identity metadata
 	publicIP := c.Handler.parentConfig.Common.PublicIP
@@ -96,7 +98,10 @@ func (c *Client) connect() error {
 		publicIP = "127.0.0.1"
 	}
 
-	client, err := safesocket.CreateHybrid(profile, c.addr, publicIP, "client", false)
+	sockCfg := safesocket_models.NewHybridSocketConfig(profile, "client", publicIP, safesocket_models.IsDockerRuntime())
+	sockCfg.CertFile, sockCfg.KeyFile, sockCfg.CAFile, sockCfg.TLSMode = extractLocalTLSForClient(c.Handler.parentConfig, identity)
+
+	client, err := safesocket.CreateWithConfig(profile, c.addr, sockCfg, "client", false)
 	if err != nil {
 		c.Handler.parentConfig.Logger.Error("Client: Failed to create socket to %s (using safe-socket): %v", c.addr, err)
 		return err
@@ -121,6 +126,63 @@ func (c *Client) connect() error {
 	c.sock = client
 	c.mu.Unlock()
 	return nil
+}
+
+// -----------------------------------------------------------------------------
+
+func extractLocalTLSForClient(cfg *core.Config, identity string) (certFile, keyFile, caFile, tlsMode string) {
+	if cfg == nil || cfg.Local == nil {
+		return "", "", "", ""
+	}
+	extractMap := func(raw interface{}) map[string]interface{} {
+		switch m := raw.(type) {
+		case map[string]interface{}:
+			return m
+		case map[interface{}]interface{}:
+			out := make(map[string]interface{}, len(m))
+			for k, v := range m {
+				if ks, ok := k.(string); ok {
+					out[ks] = v
+				}
+			}
+			return out
+		}
+		return nil
+	}
+	readTLSBlock := func(m map[string]interface{}) (string, string, string, string) {
+		if m == nil {
+			return "", "", "", ""
+		}
+		strVal := func(k string) string {
+			if s, ok := m[k].(string); ok {
+				return strings.TrimSpace(s)
+			}
+			return ""
+		}
+		return strVal("cert_file"), strVal("key_file"), strVal("ca_file"), strVal("mode")
+	}
+
+	candidates := []string{identity}
+	if under := strings.ReplaceAll(identity, "-", "_"); under != identity {
+		candidates = append(candidates, under)
+	}
+	if dash := strings.ReplaceAll(identity, "_", "-"); dash != identity {
+		candidates = append(candidates, dash)
+	}
+	for _, key := range candidates {
+		if svcMap := extractMap(cfg.Local[key]); svcMap != nil {
+			if tlsMap := extractMap(svcMap["tls"]); tlsMap != nil {
+				cFile, kFile, ca, mode := readTLSBlock(tlsMap)
+				if cFile != "" || kFile != "" || ca != "" || mode != "" {
+					return cFile, kFile, ca, mode
+				}
+			}
+		}
+	}
+	if tlsMap := extractMap(cfg.Local["tls"]); tlsMap != nil {
+		return readTLSBlock(tlsMap)
+	}
+	return "", "", "", ""
 }
 
 // -----------------------------------------------------------------------------

@@ -55,9 +55,34 @@ func ResolveConfigPath(targetName string) string {
 	return loader.ResolveConfigPath(targetName)
 }
 
+// Encrypt encrypts plaintext with a volatile RSA public key PEM into ENC(base64).
+func Encrypt(plaintext, publicKeyPEM string) (string, error) {
+	return secret.EncryptVolatile(plaintext, publicKeyPEM)
+}
+
 // Decrypt decrypts a single ENC(...) ciphertext string.
 func Decrypt(ciphertext string) (string, error) {
 	return secret.Decrypt(ciphertext)
+}
+
+// DecryptForService decrypts a single ENC(...) ciphertext using the scoped private key for serviceName.
+func DecryptForService(ciphertext, serviceName string) (string, error) {
+	return secret.DecryptForService(ciphertext, serviceName)
+}
+
+// SetDefaultServiceName registers the default process service identity for scoped key resolution.
+func SetDefaultServiceName(name string) {
+	secret.SetDefaultServiceName(name)
+}
+
+// DecryptWithKey decrypts a single ENC(...) ciphertext using a volatile private key PEM without touching disk or cache.
+func DecryptWithKey(ciphertext, privateKeyPEM string) (string, error) {
+	return secret.DecryptWithPrivateKeyPEM(ciphertext, privateKeyPEM)
+}
+
+// GenerateEphemeralKeyPair generates a volatile RSA keypair in memory without writing to disk.
+func GenerateEphemeralKeyPair(bits int) (publicKeyPEM, privateKeyPEM string, err error) {
+	return secret.GenerateEphemeralKeyPairPEM(bits)
 }
 
 // ProcessConfigSecrets is a helper that decrypts all ENC(...) blocks in a raw byte slice.

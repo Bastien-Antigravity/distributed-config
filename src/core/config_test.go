@@ -500,6 +500,62 @@ func TestConfig_ResolveCapabilityAndVersion(t *testing.T) {
 
 // -----------------------------------------------------------------------------
 
+func TestConfig_SplitBindAndAdvertiseHostDiscovery(t *testing.T) {
+	caps := map[string]interface{}{
+		"notif_server": map[string]interface{}{
+			"ip":           "0.0.0.0",
+			"bind_ip":      "0.0.0.0",
+			"advertise_ip": "100.64.0.22",
+			"port":         "1026",
+			"grpc_port":    "1027",
+			"rest_port":    "1029",
+		},
+	}
+
+	// 1. On notif-server itself (own capability), bind_ip/ip wins over advertise_ip.
+	ownCfg := NewDefaultConfig()
+	ownCfg.Common.Name = "notif-server"
+	ownCfg.Capabilities = caps
+
+	if addr, err := ownCfg.GetAddress("notif_server"); err != nil || addr != "0.0.0.0:1026" {
+		t.Fatalf("expected own TCP listen addr 0.0.0.0:1026, got %q (err=%v)", addr, err)
+	}
+	if addr, err := ownCfg.GetGRPCAddress("notif_server"); err != nil || addr != "0.0.0.0:1027" {
+		t.Fatalf("expected own gRPC listen addr 0.0.0.0:1027, got %q (err=%v)", addr, err)
+	}
+	if addr, err := ownCfg.GetRESTAddress("notif_server"); err != nil || addr != "0.0.0.0:1029" {
+		t.Fatalf("expected own REST listen addr 0.0.0.0:1029, got %q (err=%v)", addr, err)
+	}
+
+	// 2. On peer web-interface, advertise_ip wins for TCP, gRPC, REST, and GetCapability.
+	peerCfg := NewDefaultConfig()
+	peerCfg.Common.Name = "web-interface"
+	peerCfg.Capabilities = caps
+
+	if addr, err := peerCfg.GetAddress("notif_server"); err != nil || addr != "100.64.0.22:1026" {
+		t.Fatalf("expected peer TCP addr 100.64.0.22:1026, got %q (err=%v)", addr, err)
+	}
+	if addr, err := peerCfg.GetGRPCAddress("notif_server"); err != nil || addr != "100.64.0.22:1027" {
+		t.Fatalf("expected peer gRPC addr 100.64.0.22:1027, got %q (err=%v)", addr, err)
+	}
+	if addr, err := peerCfg.GetRESTAddress("notif_server"); err != nil || addr != "100.64.0.22:1029" {
+		t.Fatalf("expected peer REST addr 100.64.0.22:1029, got %q (err=%v)", addr, err)
+	}
+
+	var notifCap struct {
+		IP   string `json:"ip"`
+		Port string `json:"port"`
+	}
+	if err := peerCfg.GetCapability("notif_server", &notifCap); err != nil {
+		t.Fatalf("peer GetCapability failed: %v", err)
+	}
+	if notifCap.IP != "100.64.0.22" {
+		t.Fatalf("expected peer GetCapability IP 100.64.0.22, got %q", notifCap.IP)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
 func BenchmarkConfig_Get(b *testing.B) {
 	cfg := &Config{}
 	initial := map[string]map[string]string{

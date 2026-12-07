@@ -1,19 +1,21 @@
 package main
 
+// cli:allow-print
+
 // =============================================================================
 // ESSENTIAL PROCESS:
-// Fleet administrative utility for RSA-2048 keypair generation and plaintext
-// token encryption into canonical ENC(...) format for configuration files.
+// Fleet administrative utility for RSA-2048 keypair generation (legacy or per-service),
+// plaintext token encryption into canonical ENC(...) format, and X.509 mTLS issuance.
 //
 // DATA FLOW:
-// 1. Input: CLI subcommands ("keygen", "encrypt", "help") and associated flags.
-// 2. Logic: Uses crypto/rsa and x509 for keygen; invokes secret.Encrypt for tokens.
-// 3. Output: Encrypted ENC(...) strings or public/private PEM keypair files on disk.
+// 1. Input: CLI subcommands ("keygen", "encrypt", "tlsgen", "help") and associated flags.
+// 2. Logic: Uses crypto/rsa and x509 for keygen/tlsgen; invokes secret.Encrypt for tokens.
+// 3. Output: Encrypted ENC(...) strings, per-service PEM keypairs, or mTLS certs on disk.
 //
 // KEY PARAMETERS:
-// - --dir: Destination directory for generated PEM key files.
-// - --key: Path to public key PEM for encryption.
-// - --token: Plaintext secret string to be encrypted into ENC(...) format.
+// - --dir / --pub-dir: Destination directories for generated private/public PEM key files.
+// - --service / --all / --force: Per-service RSA keypair generation controls.
+// - --key / --token: Public key path and plaintext secret string for ENC(...) encryption.
 // =============================================================================
 
 import (
@@ -24,8 +26,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/Bastien-Antigravity/distributed-config/src/secret"
+
 	"github.com/spf13/pflag"
 )
 
@@ -54,35 +59,141 @@ func main() {
 	}
 }
 
+// -----------------------------------------------------------------------------
+
 func printUsage() {
 	fmt.Println("Usage: config-tool <command> [options]")
 	fmt.Println("\nCommands:")
-	fmt.Println("  keygen   Generate a new RSA key pair")
+	fmt.Println("  keygen   Generate RSA-2048 key pair(s) (legacy or per-service)")
 	fmt.Println("  encrypt  Encrypt a secret token using a public key")
 	fmt.Println("  tlsgen   Generate Fleet Root CA and per-service mTLS certificates")
 	fmt.Println("  help     Show this help message")
 	fmt.Println("\nRun 'config-tool <command> --help' for more information on a command.")
 }
 
+// -----------------------------------------------------------------------------
+
 func handleKeygen() {
 	flags := pflag.NewFlagSet("keygen", pflag.ExitOnError)
-	outputDir := flags.String("dir", ".", "Directory to save the generated .pem keys")
+	outputDir := flags.String("dir", ".", "Directory to save generated private .pem keys")
+	pubDir := flags.String("pub-dir", "", "Optional separate directory for generated .pub keys (defaults to --dir)")
+	service := flags.String("service", "", "Generate scoped <service>.pem and <service>.pub keypair")
+	genAll := flags.Bool("all", false, "Generate scoped <service>.pem/.pub keypairs for all fleet services")
+	force := flags.Bool("force", false, "Overwrite existing per-service keypair files")
 	if err := flags.Parse(os.Args[2:]); err != nil {
 		fmt.Printf("Error parsing flags: %v\n", err)
 		os.Exit(1)
 	}
 
-	privPath, pubPath, err := generateRSAKeyPair(*outputDir)
-	if err != nil {
-		fmt.Printf("Error: %v\n", err)
-		os.Exit(1)
+	privOutDir := expandHomePrefix(strings.TrimSpace(*outputDir))
+	pubOutDir := expandHomePrefix(strings.TrimSpace(*pubDir))
+	if pubOutDir == "" {
+		pubOutDir = privOutDir
+	}
+	svcName := strings.TrimSpace(*service)
+
+	if !*genAll && svcName == "" {
+		privPath, pubPath, err := generateRSAKeyPair(privOutDir)
+		if err != nil {
+			fmt.Printf("Error: %v\n", err)
+			os.Exit(1)
+		}
+
+		fmt.Println("----------------------------------------------------------------")
+		fmt.Println("RSA Key Pair Generated Successfully!")
+		fmt.Printf(" - %s (KEEP THIS SECRET)\n", privPath)
+		fmt.Printf(" - %s (Non-sensitive, used for encryption)\n", pubPath)
+		fmt.Println("----------------------------------------------------------------")
+		return
 	}
 
 	fmt.Println("----------------------------------------------------------------")
-	fmt.Println("RSA Key Pair Generated Successfully!")
-	fmt.Printf(" - %s (KEEP THIS SECRET)\n", privPath)
-	fmt.Printf(" - %s (Non-sensitive, used for encryption)\n", pubPath)
+	if *genAll {
+		for _, fleetSvc := range defaultFleetTLSServices {
+			privPath, pubPath, created, err := generateServiceRSAKeyPair(privOutDir, pubOutDir, fleetSvc, *force)
+			if err != nil {
+				fmt.Printf("Error generating RSA keypair for %s: %v\n", fleetSvc, err)
+				os.Exit(1)
+			}
+			printKeygenResult(fleetSvc, privPath, pubPath, created)
+		}
+	}
+	if svcName != "" && (!*genAll || !slices.Contains(defaultFleetTLSServices, svcName)) {
+		privPath, pubPath, created, err := generateServiceRSAKeyPair(privOutDir, pubOutDir, svcName, *force)
+		if err != nil {
+			fmt.Printf("Error generating RSA keypair for %s: %v\n", svcName, err)
+			os.Exit(1)
+		}
+		printKeygenResult(svcName, privPath, pubPath, created)
+	}
 	fmt.Println("----------------------------------------------------------------")
+}
+
+// -----------------------------------------------------------------------------
+
+func printKeygenResult(label, privPath, pubPath string, created bool) {
+	status := "SKIPPED (already exists)"
+	if created {
+		status = "CREATED"
+	}
+	fmt.Printf("[%s] %s\n", label, status)
+	fmt.Printf(" - priv: %s\n", privPath)
+	fmt.Printf(" - pub:  %s\n", pubPath)
+}
+
+// -----------------------------------------------------------------------------
+
+func generateServiceRSAKeyPair(privDir, pubDir, serviceName string, force bool) (privPath, pubPath string, created bool, err error) {
+	if strings.TrimSpace(privDir) == "" {
+		return "", "", false, fmt.Errorf("private key output directory must not be empty")
+	}
+	if err := validateServiceName(serviceName); err != nil {
+		return "", "", false, err
+	}
+	if strings.TrimSpace(pubDir) == "" {
+		pubDir = privDir
+	}
+
+	slug := strings.ReplaceAll(strings.TrimSpace(serviceName), "_", "-")
+	if err := os.MkdirAll(privDir, 0755); err != nil {
+		return "", "", false, fmt.Errorf("creating private key directory %s: %w", privDir, err)
+	}
+	if err := os.MkdirAll(pubDir, 0755); err != nil {
+		return "", "", false, fmt.Errorf("creating public key directory %s: %w", pubDir, err)
+	}
+
+	privPath = filepath.Join(privDir, slug+".pem")
+	pubPath = filepath.Join(pubDir, slug+".pub")
+
+	privExists := fileExists(privPath)
+	pubExists := fileExists(pubPath)
+	if !force {
+		if privExists && pubExists {
+			return privPath, pubPath, false, nil
+		}
+		if privExists || pubExists {
+			return "", "", false, fmt.Errorf("incomplete RSA keypair state for %s: pass --force to regenerate", slug)
+		}
+	}
+
+	privKey, err := rsa.GenerateKey(rand.Reader, rsaKeyBits)
+	if err != nil {
+		return "", "", false, fmt.Errorf("generating RSA keypair for %s: %w", slug, err)
+	}
+
+	if err := writePEMFile(privPath, "RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(privKey), 0600); err != nil {
+		return "", "", false, err
+	}
+
+	pubBytes, err := x509.MarshalPKIXPublicKey(&privKey.PublicKey)
+	if err != nil {
+		return "", "", false, fmt.Errorf("marshaling public key for %s: %w", slug, err)
+	}
+	if err := writePEMFile(pubPath, "PUBLIC KEY", pubBytes, 0644); err != nil {
+		return "", "", false, err
+	}
+
+	return privPath, pubPath, true, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -126,7 +237,10 @@ func generateRSAKeyPair(outputDir string) (privPath, pubPath string, err error) 
 		_ = pubFile.Close()
 	}()
 
-	pubBytes, _ := x509.MarshalPKIXPublicKey(&privKey.PublicKey)
+	pubBytes, err := x509.MarshalPKIXPublicKey(&privKey.PublicKey)
+	if err != nil {
+		return "", "", fmt.Errorf("marshaling public key: %w", err)
+	}
 	pubPEM := &pem.Block{
 		Type:  "PUBLIC KEY",
 		Bytes: pubBytes,
@@ -137,6 +251,8 @@ func generateRSAKeyPair(outputDir string) (privPath, pubPath string, err error) 
 
 	return privPath, pubPath, nil
 }
+
+// -----------------------------------------------------------------------------
 
 func handleEncrypt() {
 	flags := pflag.NewFlagSet("encrypt", pflag.ExitOnError)

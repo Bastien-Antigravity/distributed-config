@@ -12,7 +12,8 @@ package secret
 //
 // KEY PARAMETERS:
 // - BASTIEN_PRIVATE_KEY: Raw PEM string environment override.
-// - BASTIEN_PRIVATE_KEY_PATH: Filesystem path to private key PEM (default: /etc/bastien/private.pem).
+// - BASTIEN_PRIVATE_KEY_PATH: Explicit filesystem path to private key PEM.
+// - BASTIEN_KEYS_DIR: Directory holding per-service <service>.pem keys (default: /etc/bastien/keys).
 // =============================================================================
 
 import (
@@ -24,6 +25,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -36,17 +38,28 @@ import (
 var ENC_REGEX = regexp.MustCompile(`ENC\(([^)]+)\)`)
 
 var defaultSystemPrivateKeyPath = "/etc/bastien/private.pem"
+var defaultKeysDir = "/etc/bastien/keys"
+
+type cachedScopedKey struct {
+	key     *rsa.PrivateKey
+	modTime time.Time
+	size    int64
+}
 
 var (
-	keyCacheMu    sync.RWMutex
-	cachedKey     *rsa.PrivateKey
-	cachedEnvHash [32]byte
-	cachedPath    string
-	cachedModTime time.Time
-	cachedSize    int64
+	keyCacheMu         sync.RWMutex
+	cachedKey          *rsa.PrivateKey
+	cachedEnvHash      [32]byte
+	cachedPath         string
+	cachedModTime      time.Time
+	cachedSize         int64
+	defaultServiceName string
+	scopedKeyCache     = make(map[string]cachedScopedKey)
 )
 
-// ResetKeyCache clears the in-memory memoized RSA private key.
+// -----------------------------------------------------------------------------
+
+// ResetKeyCache clears all in-memory memoized RSA private keys and default service identity.
 func ResetKeyCache() {
 	keyCacheMu.Lock()
 	defer keyCacheMu.Unlock()
@@ -55,7 +68,30 @@ func ResetKeyCache() {
 	cachedPath = ""
 	cachedModTime = time.Time{}
 	cachedSize = 0
+	defaultServiceName = ""
+	scopedKeyCache = make(map[string]cachedScopedKey)
 }
+
+// -----------------------------------------------------------------------------
+
+// SetDefaultServiceName registers the current process service identity for scoped <service>.pem lookup.
+func SetDefaultServiceName(name string) {
+	keyCacheMu.Lock()
+	defaultServiceName = strings.TrimSpace(name)
+	keyCacheMu.Unlock()
+}
+
+// -----------------------------------------------------------------------------
+
+// GetDefaultServiceName returns the registered default service identity for scoped key lookup.
+func GetDefaultServiceName() string {
+	keyCacheMu.RLock()
+	name := defaultServiceName
+	keyCacheMu.RUnlock()
+	return name
+}
+
+// -----------------------------------------------------------------------------
 
 func parsePrivateKeyPEM(data []byte) (*rsa.PrivateKey, error) {
 	block, _ := pem.Decode(data)
@@ -77,7 +113,87 @@ func parsePrivateKeyPEM(data []byte) (*rsa.PrivateKey, error) {
 	return rsaKey, nil
 }
 
+// -----------------------------------------------------------------------------
+
+func resolveScopedPrivateKeyPath(serviceName string) string {
+	norm := strings.ToLower(strings.TrimSpace(serviceName))
+	if norm == "" {
+		return ""
+	}
+
+	keysDir := strings.TrimSpace(os.Getenv("BASTIEN_KEYS_DIR"))
+	if keysDir == "" {
+		keysDir = defaultKeysDir
+	}
+
+	hyphenSlug := strings.ReplaceAll(norm, "_", "-")
+	underSlug := strings.ReplaceAll(norm, "-", "_")
+	candidates := []string{hyphenSlug}
+	if underSlug != hyphenSlug {
+		candidates = append(candidates, underSlug)
+	}
+	if hyphenSlug == "log-shipper" {
+		candidates = append(candidates, "watchdog-agent", "watchdog_agent")
+	}
+
+	for _, cand := range candidates {
+		candPath := filepath.Join(keysDir, cand+".pem")
+		if info, err := os.Stat(candPath); err == nil && !info.IsDir() {
+			return candPath
+		}
+	}
+	return ""
+}
+
+// -----------------------------------------------------------------------------
+
+func loadCachedScopedKey(keyPath string) (*rsa.PrivateKey, error) {
+	info, err := os.Stat(keyPath)
+	if err != nil {
+		return nil, fmt.Errorf("scoped private key not readable at %s: %w", keyPath, err)
+	}
+
+	keyCacheMu.RLock()
+	if entry, ok := scopedKeyCache[keyPath]; ok && entry.key != nil && entry.modTime.Equal(info.ModTime()) && entry.size == info.Size() {
+		k := entry.key
+		keyCacheMu.RUnlock()
+		return k, nil
+	}
+	keyCacheMu.RUnlock()
+
+	data, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil, fmt.Errorf("scoped private key not readable at %s: %w", keyPath, err)
+	}
+
+	rsaKey, err := parsePrivateKeyPEM(data)
+	if err != nil {
+		return nil, err
+	}
+
+	keyCacheMu.Lock()
+	if scopedKeyCache == nil {
+		scopedKeyCache = make(map[string]cachedScopedKey)
+	}
+	scopedKeyCache[keyPath] = cachedScopedKey{
+		key:     rsaKey,
+		modTime: info.ModTime(),
+		size:    info.Size(),
+	}
+	keyCacheMu.Unlock()
+
+	return rsaKey, nil
+}
+
+// -----------------------------------------------------------------------------
+
 func getPrivateKey() (*rsa.PrivateKey, error) {
+	return getPrivateKeyForService("")
+}
+
+// -----------------------------------------------------------------------------
+
+func getPrivateKeyForService(serviceName string) (*rsa.PrivateKey, error) {
 	// 1. Check for direct key content in environment variable (Highest Priority)
 	keyContent := os.Getenv("BASTIEN_PRIVATE_KEY")
 	if keyContent != "" {
@@ -105,9 +221,24 @@ func getPrivateKey() (*rsa.PrivateKey, error) {
 		return rsaKey, nil
 	}
 
-	// 2. Fallback to file path
-	keyPath := os.Getenv("BASTIEN_PRIVATE_KEY_PATH")
+	// 2. Explicit file path override via environment variable
+	keyPath := strings.TrimSpace(os.Getenv("BASTIEN_PRIVATE_KEY_PATH"))
 	if keyPath == "" {
+		// 3. Per-service scoped private key (<BASTIEN_KEYS_DIR>/<service>.pem)
+		effectiveService := strings.TrimSpace(serviceName)
+		if effectiveService == "" {
+			effectiveService = strings.TrimSpace(os.Getenv("BASTIEN_SERVICE_NAME"))
+		}
+		if effectiveService == "" {
+			effectiveService = GetDefaultServiceName()
+		}
+		if effectiveService != "" {
+			if scopedPath := resolveScopedPrivateKeyPath(effectiveService); scopedPath != "" {
+				return loadCachedScopedKey(scopedPath)
+			}
+		}
+
+		// 4. Legacy fallback path (/etc/bastien/private.pem -> ./private.pem outside production)
 		keyPath = defaultSystemPrivateKeyPath
 		if _, err := os.Stat(keyPath); os.IsNotExist(err) && os.Getenv("APP_ENV") != "production" {
 			// Local sandbox fallback only when system key does not exist outside production
@@ -151,45 +282,35 @@ func getPrivateKey() (*rsa.PrivateKey, error) {
 	return rsaKey, nil
 }
 
+// -----------------------------------------------------------------------------
+
 // Encrypt encrypts the plaintext using the provided RSA Public Key (PEM format).
 // Returns ENC(base64(ciphertext))
-// -----------------------------------------------------------------------------
-
 func Encrypt(plaintext, publicKeyPEM string) (string, error) {
-	block, _ := pem.Decode([]byte(publicKeyPEM))
-	if block == nil {
-		return "", fmt.Errorf("failed to parse PEM block containing public key")
-	}
-
-	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
-	if err != nil {
-		return "", err
-	}
-
-	rsaPub, ok := pub.(*rsa.PublicKey)
-	if !ok {
-		return "", fmt.Errorf("not an RSA public key")
-	}
-
-	ciphertext, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, rsaPub, []byte(plaintext), nil)
-	if err != nil {
-		return "", err
-	}
-
-	return fmt.Sprintf("ENC(%s)", base64.StdEncoding.EncodeToString(ciphertext)), nil
+	return EncryptVolatile(plaintext, publicKeyPEM)
 }
 
-// Decrypt decrypts the ciphertext using the stored RSA Private Key.
-// It expects the format ENC(base64_ciphertext).
 // -----------------------------------------------------------------------------
 
+// Decrypt decrypts the ciphertext using the resolved RSA Private Key.
+// It expects the format ENC(base64_ciphertext).
 func Decrypt(ciphertext string) (string, error) {
-	priv, err := getPrivateKey()
+	return DecryptForService(ciphertext, "")
+}
+
+// -----------------------------------------------------------------------------
+
+// DecryptForService decrypts an ENC(...) ciphertext using the scoped private key
+// for serviceName (or configured env/legacy fallback when no scoped key exists).
+func DecryptForService(ciphertext, serviceName string) (string, error) {
+	priv, err := getPrivateKeyForService(serviceName)
 	if err != nil {
 		return "", err
 	}
 	return decryptWithKey(ciphertext, priv)
 }
+
+// -----------------------------------------------------------------------------
 
 func decryptWithKey(ciphertext string, priv *rsa.PrivateKey) (string, error) {
 	if !strings.HasPrefix(ciphertext, "ENC(") || !strings.HasSuffix(ciphertext, ")") {
@@ -210,17 +331,25 @@ func decryptWithKey(ciphertext string, priv *rsa.PrivateKey) (string, error) {
 	return string(plaintext), nil
 }
 
+// -----------------------------------------------------------------------------
+
 // ProcessConfigSecrets takes the raw YAML content, finds all "ENC(...)" strings,
 // decrypts them using the RSA Private Key, and returns the modified content.
 // Fails fast if any ENC(...) token is present and the key is missing or decryption fails.
+func ProcessConfigSecrets(content []byte) ([]byte, error) {
+	return ProcessConfigSecretsForService(content, "")
+}
+
 // -----------------------------------------------------------------------------
 
-func ProcessConfigSecrets(content []byte) ([]byte, error) {
+// ProcessConfigSecretsForService decrypts all ENC(...) blocks in content using the
+// scoped private key for serviceName (failing fast on missing key or mismatch).
+func ProcessConfigSecretsForService(content []byte, serviceName string) ([]byte, error) {
 	if !ENC_REGEX.Match(content) {
 		return content, nil
 	}
 
-	priv, err := getPrivateKey()
+	priv, err := getPrivateKeyForService(serviceName)
 	if err != nil {
 		return nil, fmt.Errorf("secret decryption failed: %w", err)
 	}
