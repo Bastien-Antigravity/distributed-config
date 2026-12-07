@@ -16,11 +16,12 @@ KEY PARAMETERS:
 """
 
 
-from os import getenv as osGetenv
+from os import environ as osEnviron, getenv as osGetenv
 from os.path import abspath as osPathAbspath, dirname as osPathDirname, exists as osPathExists, join as osPathJoin
 from platform import system as platformSystem
 from subprocess import run as subprocessRun
 from sys import path as sysPath
+from tempfile import TemporaryDirectory as tempTemporaryDirectory
 from time import sleep as timeSleep
 from unittest import TestCase as unittestTestCase, main as unittestMain
 
@@ -35,25 +36,54 @@ from distconf import DistConfig, DistConfError
 class TestDistConfigFull(unittestTestCase):
     @classmethod
     def setUpClass(cls):
+        cls._prev_config_path = osEnviron.get("CONFIG_PATH")
+        cls._tmp_dir = tempTemporaryDirectory()
+        cfg_path = osPathJoin(cls._tmp_dir.name, "standalone.yaml")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                'common:\n'
+                '  name: "py-distconf-test"\n'
+                '  public_ip: "127.0.0.1"\n'
+                'capabilities:\n'
+                '  config_server:\n'
+                '    ip: "127.0.0.1"\n'
+                '    port: "3306"\n'
+                '  log_server:\n'
+                '    ip: "127.0.0.1"\n'
+                '    port: "9020"\n'
+            )
+        osEnviron["CONFIG_PATH"] = cfg_path
+
+        # Climb 4 levels: tests/ -> python/ -> distconf/ -> distributed-config/ (ROOT)
+        root_dir = osPathDirname(osPathDirname(osPathDirname(osPathDirname(osPathAbspath(__file__)))))
+
         # 1. Prioritize the environment variable (Set by Fleet CI or manual dev)
         cls.lib_path = osGetenv("LIBDISTCONF_PATH")
-        
-        # 2. If not set, try to find it in the standard relative location
+
+        # 2. If not set, locate libdistconf relative to repository root (CWD-independent)
         if not cls.lib_path:
             system = platformSystem()
             ext = ".dylib" if system == "Darwin" else (".dll" if system == "Windows" else ".so")
-            cls.lib_path = osPathAbspath(f"../../distconf/libdistconf/libdistconf{ext}")
-            
+            cls.lib_path = osPathJoin(root_dir, "distconf", "libdistconf", f"libdistconf{ext}")
+
         # 3. Safety Hatch: If the library is missing, attempt to build it via the root Makefile
         if not osPathExists(cls.lib_path):
-            # Climb 4 levels: tests/ -> python/ -> distconf/ -> distributed-config/ (ROOT)
-            root_dir = osPathDirname(osPathDirname(osPathDirname(osPathDirname(osPathAbspath(__file__)))))
             makefile = osPathJoin(root_dir, "Makefile")
             if osPathExists(makefile):
                 print(f"Library missing at {cls.lib_path}. Attempting auto-build via {root_dir}...")
                 subprocessRun(["make", "-C", root_dir, "build-lib"], check=False)
             else:
                 print(f"Warning: Library missing and root Makefile not found at {root_dir}")
+
+    # -----------------------------------------------------------------------------------------------
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._prev_config_path is None:
+            osEnviron.pop("CONFIG_PATH", None)
+        else:
+            osEnviron["CONFIG_PATH"] = cls._prev_config_path
+        cls._tmp_dir.cleanup()
 
     # -----------------------------------------------------------------------------------------------
 

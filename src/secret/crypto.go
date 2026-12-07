@@ -187,12 +187,6 @@ func loadCachedScopedKey(keyPath string) (*rsa.PrivateKey, error) {
 
 // -----------------------------------------------------------------------------
 
-func getPrivateKey() (*rsa.PrivateKey, error) {
-	return getPrivateKeyForService("")
-}
-
-// -----------------------------------------------------------------------------
-
 func getPrivateKeyForService(serviceName string) (*rsa.PrivateKey, error) {
 	// 1. Check for direct key content in environment variable (Highest Priority)
 	keyContent := os.Getenv("BASTIEN_PRIVATE_KEY")

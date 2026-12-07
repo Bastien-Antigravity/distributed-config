@@ -68,7 +68,7 @@ func TestEncryptionRoundTrip(t *testing.T) {
 		Bytes: x509.MarshalPKCS1PrivateKey(privKey),
 	})
 
-	// 2. Setup local private.pem for getPrivateKey() fallback
+	// 2. Setup local private.pem for getPrivateKeyForService("") fallback
 	tempKeyFile := "./private.pem"
 	_ = os.WriteFile(tempKeyFile, privPEM, 0600)
 	defer func() {

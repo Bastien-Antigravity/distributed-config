@@ -298,6 +298,32 @@ impl Drop for DistConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Once;
+
+    static INIT_TEST_CONFIG: Once = Once::new();
+
+    fn setup_isolated_config() {
+        INIT_TEST_CONFIG.call_once(|| {
+            let cfg_path = std::env::temp_dir().join(format!(
+                "distconf_rust_test_{}.yaml",
+                std::process::id()
+            ));
+            let yaml = concat!(
+                "common:\n",
+                "  name: \"rust-distconf-test\"\n",
+                "  public_ip: \"127.0.0.1\"\n",
+                "capabilities:\n",
+                "  config_server:\n",
+                "    ip: \"127.0.0.1\"\n",
+                "    port: \"3306\"\n",
+                "  log_server:\n",
+                "    ip: \"127.0.0.1\"\n",
+                "    port: \"9020\"\n",
+            );
+            std::fs::write(&cfg_path, yaml).expect("failed to write isolated distconf test YAML");
+            std::env::set_var("CONFIG_PATH", &cfg_path);
+        });
+    }
 
     fn get_lib_path() -> String {
         if let Ok(path) = std::env::var("LIBDISTCONF_PATH") {
@@ -315,6 +341,7 @@ mod tests {
 
     #[test]
     fn test_lifecycle() {
+        setup_isolated_config();
         let lib_path = get_lib_path();
         let cfg = DistConfig::new("standalone", &lib_path).unwrap();
         assert!(cfg.handle != 0);
@@ -322,6 +349,7 @@ mod tests {
 
     #[test]
     fn test_get_set() {
+        setup_isolated_config();
         println!("Starting test_get_set");
         let lib_path = get_lib_path();
         println!("Loading DistConfig...");
@@ -336,6 +364,7 @@ mod tests {
 
     #[test]
     fn test_capabilities_and_cache_reuse() {
+        setup_isolated_config();
         let lib_path = get_lib_path();
         let cfg1 = DistConfig::new("dev", &lib_path).expect("dev alias init failed");
         let cfg2 = DistConfig::new("dev", &lib_path).expect("second dev alias init failed");

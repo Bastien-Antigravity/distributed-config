@@ -14,8 +14,13 @@
 #include "../DistConf.hpp"
 #include <cassert>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <string>
 #include <thread>
+#include <unistd.h>
 
 using namespace distconf;
 
@@ -108,6 +113,23 @@ void test_validation() {
 }
 
 int main() {
+  std::string cfg_path =
+      "/tmp/distconf_cpp_test_" + std::to_string(getpid()) + ".yaml";
+  {
+    std::ofstream ofs(cfg_path);
+    ofs << "common:\n"
+        << "  name: \"cpp-distconf-test\"\n"
+        << "  public_ip: \"127.0.0.1\"\n"
+        << "capabilities:\n"
+        << "  config_server:\n"
+        << "    ip: \"127.0.0.1\"\n"
+        << "    port: \"3306\"\n"
+        << "  log_server:\n"
+        << "    ip: \"127.0.0.1\"\n"
+        << "    port: \"9020\"\n";
+  }
+  setenv("CONFIG_PATH", cfg_path.c_str(), 1);
+
   try {
     test_lifecycle();
     test_data_operations();
@@ -120,8 +142,12 @@ int main() {
     std::cout << "  All C++ SDK Parity Tests Passed! " << std::endl;
     std::cout << "=======================================" << std::endl;
   } catch (const std::exception &e) {
+    unsetenv("CONFIG_PATH");
+    std::remove(cfg_path.c_str());
     std::cerr << "\n!!! TEST FAILED: " << e.what() << std::endl;
     return 1;
   }
+  unsetenv("CONFIG_PATH");
+  std::remove(cfg_path.c_str());
   return 0;
 }

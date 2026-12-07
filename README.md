@@ -24,7 +24,7 @@ A robust, strategy-based configuration management library for distributed system
 
 The library uses a layered approach to build the final configuration:
 
-1.  **Code Defaults**: The application initializes with a hardcoded set of "safe" defaults (defined in `src/core/defaults.go`). This ensures the application can always start, even without a config file.
+1.  **Minimal Struct Initialization (`src/core/defaults.go`)**: Initializes an empty `Config` container (`Common.PublicIP = "127.0.0.1"`, retry backoff timings, empty `Capabilities` and `Local` maps, and an initialized `LiveConfig` atomic pointer) with **zero silent hardcoded service/port fallbacks**. Required service capabilities must be supplied via YAML, environment variables, or `config-server` sync.
 2.  **Configuration Discovery (`ResolveConfigPath`)**: The library searches for a YAML configuration file in strict priority order:
     *   **Priority 0 — Explicit Environment Overrides (Highest Precedence)**:
         *   `CONFIG_PATH`: Directly specifies the file path (fail-fast if missing when explicitly set) or a directory containing `<profile>.yaml` / `standalone.yaml`.
@@ -35,7 +35,7 @@ The library uses a layered approach to build the final configuration:
         2. `<dir>/standalone.yaml` (fallback when `<profile> != "standalone"`)
     *   **Fallback Path**: `<baseDir>/<profile>.yaml` (or `config.yaml` if no target profile was given).
 3.  **Environment Variables**: Values in the YAML file can use `${VAR_NAME:default}` syntax. These are expanded using the system's environment variables at runtime (and `NAME`, `RESET`, `CF_IP`, `CF_PORT`, `LS_IP`, `LS_PORT` are applied via `LoadCommonFromEnv`).
-4.  **Remote Sync**: For `test`, `staging`, and `production`, the library connects to `config-server` to fetch `LiveConfig` updates (`GET_SYNC`) and starts the background `Watch()` listener.
+4.  **Remote Dynamic Sync (`LiveConfig`)**: For `test`, `staging`, and `production`, the library connects to `config-server` to hydrate and continuously stream `LiveConfig` updates (`GET_SYNC` + `Watch()`), while static `common`/`capabilities`/`local:` settings remain anchored by the resolved YAML profile and CLI overrides (`microservice-toolbox` `LoadConfig`).
 
 ## Features
 
@@ -135,7 +135,7 @@ func main() {
 | Profile      | Description |
 |---|---|
 | **standalone** | Loads from local YAML file only. No network connection. |
-| **test**       | Uses hardcoded "safe" defaults (127.0.0.2). Connects to server to mimic production. |
+| **test**       | Connects to `config-server` (`GET_SYNC` & `Watch()`) to mimic production behavior against test YAML/env configuration (zero hardcoded fallback ports). |
 | **staging**    | CloudStrategy (Read-Only). Remote sync disabled. Mandatory local configuration file. |
 | **production** | CloudStrategy (Full Sync). Enforces strict safety checks (e.g. No 127.0.0.2). |
 

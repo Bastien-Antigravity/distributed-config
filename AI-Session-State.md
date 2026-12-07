@@ -32,3 +32,5 @@ Status: Active / Ready
 - Switched `src/network/client.go` from hardcoded `"tcp-hello:<id>"` to `"auto-hello:<id>"` with `local.tls` path extraction into `SocketConfig`, rebuilt `distconf/libdistconf/libdistconf.dylib`, and verified `go test -race ./...` + `validate-compliance distributed-config --strict-imports --strict-lean` (`ALL CLEAR`, 0 removed tests).
 
 - **2026-12-07 (Phase 4 Data-Plane Security)**: Extended `config-tool tlsgen` (`defaultFleetTLSServices` & `buildSANs`) with `nats-server` (`nats`, `nats-server-docker`, `nats-server-prod`, `nats-server-local`) and `timescale-db` (`timescale_db`, `rag-db`, `rag-db-docker`, `rag-db-prod`, `rag-db-local`) leaf certs and SAN aliases; added `TestTLSGen_DataPlaneServiceSANs` and rebuilt `config-tool`.
+
+- **2026-12-07 (Dead-Code Pruning)**: Removed unused `getPrivateKey()` wrapper in `src/secret/crypto.go` (superseded by `getPrivateKeyForService`) and updated test comment in `src/secret/crypto_test.go`.
