@@ -36,3 +36,5 @@ Status: Active / Ready
 - **2026-12-07 (Dead-Code Pruning)**: Removed unused `getPrivateKey()` wrapper in `src/secret/crypto.go` (superseded by `getPrivateKeyForService`) and updated test comment in `src/secret/crypto_test.go`.
 
 - **2026-12-09 (CGO FFI Live `CONFIG_PATH` Synchronization)**: Added `syncConfigEnvFromC()` in `src/cgo_bridge/initialize.go` (`New`) to synchronize C-level `CONFIG_PATH` and `SHARED_CONFIG_PATH` (`C.getenv`) into Go's `os.Getenv` snapshot so C++ (`setenv` after `-ldistconf` load) and Rust (`std::env::set_var`) single-repo tests resolve isolated temp YAML fixtures deterministically.
+
+- **2026-12-09 (CI Hotfix — Self-Contained `libdistconf.h`)**: Inlined `helpers.h` constants and `extern "C"` prototypes (`#ifndef HELPERS_H`) directly into `cmd/libdistconf/main.go` and regenerated `distconf/libdistconf/libdistconf.h` so relocatable `~/.bastien/lib/libdistconf.h` compiles cleanly in downstream C++ repositories (`microservice-toolbox/cpp`) without `../../src/cgo_bridge/helpers.h`.
