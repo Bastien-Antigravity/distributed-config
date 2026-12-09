@@ -34,3 +34,5 @@ Status: Active / Ready
 - **2026-12-07 (Phase 4 Data-Plane Security)**: Extended `config-tool tlsgen` (`defaultFleetTLSServices` & `buildSANs`) with `nats-server` (`nats`, `nats-server-docker`, `nats-server-prod`, `nats-server-local`) and `timescale-db` (`timescale_db`, `rag-db`, `rag-db-docker`, `rag-db-prod`, `rag-db-local`) leaf certs and SAN aliases; added `TestTLSGen_DataPlaneServiceSANs` and rebuilt `config-tool`.
 
 - **2026-12-07 (Dead-Code Pruning)**: Removed unused `getPrivateKey()` wrapper in `src/secret/crypto.go` (superseded by `getPrivateKeyForService`) and updated test comment in `src/secret/crypto_test.go`.
+
+- **2026-12-09 (CGO FFI Live `CONFIG_PATH` Synchronization)**: Added `syncConfigEnvFromC()` in `src/cgo_bridge/initialize.go` (`New`) to synchronize C-level `CONFIG_PATH` and `SHARED_CONFIG_PATH` (`C.getenv`) into Go's `os.Getenv` snapshot so C++ (`setenv` after `-ldistconf` load) and Rust (`std::env::set_var`) single-repo tests resolve isolated temp YAML fixtures deterministically.

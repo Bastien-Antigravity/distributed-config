@@ -23,7 +23,9 @@ import "C"
 // -----------------------------------------------------------------------------
 
 import (
+	"os"
 	"sync"
+	"unsafe"
 
 	"github.com/Bastien-Antigravity/distributed-config"
 	"github.com/Bastien-Antigravity/distributed-config/src/factory"
@@ -42,8 +44,26 @@ var (
 
 // -------------------------------------------------------------------------
 
+// syncConfigEnvFromC propagates live C-level environment overrides (set via C++ setenv or Rust
+// std::env::set_var after c-shared runtime initialization) into Go's os.Getenv snapshot.
+func syncConfigEnvFromC() {
+	for _, key := range []string{"CONFIG_PATH", "SHARED_CONFIG_PATH"} {
+		cKey := C.CString(key)
+		cVal := C.getenv(cKey)
+		C.free(unsafe.Pointer(cKey))
+		if cVal != nil {
+			_ = os.Setenv(key, C.GoString(cVal))
+		} else {
+			_ = os.Unsetenv(key)
+		}
+	}
+}
+
+// -------------------------------------------------------------------------
+
 // New is a Go-native wrapper for DistConf_New.
 func New(profile string) uintptr {
+	syncConfigEnvFromC()
 	prof := sanitizeString(profile)
 
 	if _, err := factory.NewStrategy(prof); err != nil {
