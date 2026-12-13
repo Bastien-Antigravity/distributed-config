@@ -1,6 +1,6 @@
 module github.com/Bastien-Antigravity/distributed-config
 
-go 1.25.4
+go 1.25.8
 
 require (
 	github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261209132137-c5a2c2328a8e
