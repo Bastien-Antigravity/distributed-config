@@ -3,7 +3,7 @@ module github.com/Bastien-Antigravity/distributed-config
 go 1.25.8
 
 require (
-	github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261209132137-c5a2c2328a8e
+	github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261213112054-e1217d567d01
 	github.com/spf13/pflag v1.0.10
 	github.com/stretchr/testify v1.11.1
 	google.golang.org/protobuf v1.36.11
