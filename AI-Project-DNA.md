@@ -22,7 +22,7 @@ tags:
 
 ## 👥 Roles & Responsibilities
 - **Architect**:
-  - Maintain zero-allocation, lock-free RCU atomic pointer swaps for configuration reads.
+  - Maintain lock-free RCU atomic pointer swaps for configuration reads (with zero-allocation hot-path string lookups in `Get(section, key)`, verified by `BenchmarkConfig_Get` in `src/core/config_test.go`).
   - Preserve backward-compatible CGO ABI export signatures across all ecosystem microservices.
   - Guard configuration precedence (CLI flags > local YAML > config server > environment variables).
 - **Developer**:

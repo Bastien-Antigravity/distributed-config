@@ -15,9 +15,20 @@ Reliability is a core requirement for a configuration library. This project empl
 
 ## Test Categories
 
-### Unit Tests
-Unit tests are co-located with the source code in `_test.go` files. They focus on individual component logic.
-- **Example**: `src/loader/loader_test.go` validates YAML parsing and environment expansion.
+### Unit & Concurrency Tests
+Unit tests are co-located with the source code in `_test.go` files and follow **Zone-1 standalone CI isolation** (building self-contained YAML fixtures via `t.TempDir()` + `t.Setenv("CONFIG_PATH", ...)` without relying on sibling repo symlinks).
+- **Examples**:
+  - `src/loader/loader_test.go` validates YAML parsing, `${VAR:default}`/`${VAR:-default}` expansion, and fail-fast `CONFIG_PATH`.
+  - `src/core/capability_concurrency_test.go` stress-tests concurrent `ResolveCapability` / `ReplaceCapabilities` CAS snapshots and `ValidateUniquePorts()`.
+  - `src/network/protocol_correlation_test.go` verifies `request_id` correlation, delayed ACK rejection, bounded timeouts, epoch changes, and revision gap recovery.
+
+### Benchmarks
+Run allocation and throughput benchmarks for core RCU reads and delta mutations:
+```bash
+go test -bench=. -benchmem ./src/core
+```
+- `BenchmarkConfig_Get`: Verifies zero-allocation hot-path string lookup in `Config.Get(section, key)`.
+- `BenchmarkConfig_SetDelta`: Benchmarks RCU copy-on-write delta mutation.
 
 ### Stress Tests
 Stress tests focus on identifying race conditions, particularly in the CGO bridge where Go and C memory interact.

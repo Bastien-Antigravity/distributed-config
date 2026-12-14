@@ -3,10 +3,10 @@ microservice: distributed-config
 type: session-state
 status: active
 tags:
-  - '#service/distributed-config'
-  - '#type/session-state'
-  - '#state/active'
-  - '#zone/3-fleet'
+- '#service/distributed-config'
+- '#type/session-state'
+- '#state/active'
+- '#zone/3-fleet'
 ---
 
 # AI Session State: distributed-config
@@ -44,3 +44,13 @@ Status: Active / Ready
   - Enforced fail-fast `NewE()`, explicit offline `WriteOutcome` rejection (`ErrConfigServerOffline`), Protobuf `request_id`/`server_epoch` single-reader multiplexing, `os.OpenRoot` scoped key confinement, refcounted CGO `ConfigSession` shutdown drainage, and pre-network + post-hydration `ValidateUniquePorts()` in `StandaloneStrategy`, `CloudStrategy`, and `ApplyFileOverride`.
   - Refactored `CommonConfig` & `NewDefaultConfig()` (`defaults.go`, `env_loader.go`) to drop dead `CommonFilePath`/`Reset` and add ecosystem baselines (`BrainID`, `RequestTimeoutMS`, `TLSMode`, `LogLevel`, `WiretapEnabled`, `SubjectPrefix`).
   - Verified: `go test -race ./...` PASS, `debloat-audit distributed-config` (`0` findings), `validate-compliance --strict-imports --strict-lean` (`ALL CLEAR`), `libdistconf` C++/Rust/Python FFI tests PASS.
+
+
+---
+
+## 2026-12-14 (UTC) — Code-vs-Documentation Parity & Zero-Overclaim Alignment (Mission: `CODE-DOC-PARITY-2026-12-14`)
+- **Role**: `DocMaintainer` / `Sentinel` / `FleetCommander`
+- **Summary**: Audited all repository docs (`README.md`, `AGENTS.md`, `AI-Project-DNA.md`, `distconf/README.md`, `quick-overview/{Architecture-Overview,Features-Behavior,Testing-Playbook}.md`) against source code truth:
+  - Distinguished lock-free reads (`Get`, `GetCapability`, `GetAddress`, `CapabilitiesSnapshot`) from zero-allocation `Get(section, key)` (`BenchmarkConfig_Get`), removing allocation overclaims.
+  - Documented `NewE(profile)` fail-fast constructor, `RuntimeSnapshot` (`Sections`, `ServerEpoch`, `Version`), lock-free CAS `capabilities`, `ValidateUniquePorts()`, single reader loop (`readLoop`) + `request_id` correlation (`request_router.go`), explicit `WriteOutcome` (`WriteCommitted` = in-memory server `ACK`, `WriteRejected`, `WriteLocalOnly`) + `SetLocalOnly()`, RSA-2048 OAEP SHA-256 5-tier key hierarchy (`os.OpenRoot` scoped keys), and atomic per-session `ConfigSession` FFI draining (`cmd/libdistconf/main.go` + `src/cgo_bridge/`).
+  - Re-synced `11-Code-Doc` mirrors and verified `0` drifted documents / `0` broken links in `09-RAG-Engine`.

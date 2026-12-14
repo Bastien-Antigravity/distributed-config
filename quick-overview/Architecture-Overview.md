@@ -17,29 +17,29 @@ The `distributed-config` project is a robust, strategy-based configuration manag
 
 ### Strategy-Based Configuration
 The system uses a "Strategy" pattern to handle different execution environments.
--   **CloudStrategy**: Unified logic for `production` and `staging`.
--   **StandaloneStrategy**: File-only mode.
--   **TestStrategy**: Hardcoded `127.0.0.2` enforcement.
+-   **CloudStrategy**: Unified logic for `production`, `staging` (`ReadOnly: true`, `RequireFile: true`), and `test` (via `TestStrategy` delegation with `RequireFile: true` and opt-in `CHECK_TEST_IPS=true`, zero hardcoded `127.0.0.2` defaults).
+-   **StandaloneStrategy**: File-only mode enforcing `ValidateUniquePorts()`.
 -   **Location**: `src/strategies/`
 
 ### Layered Configuration Loading
 Configuration is resolved through a deterministic hierarchy:
-1.  **Defaults**: Hardcoded in `src/core/defaults.go`.
-2.  **File Discovery**: Local YAML files (e.g., `standalone.yaml`).
-3.  **Environment Expansion**: Dynamic replacement of `${VAR}` tokens in YAML.
-4.  **Remote Sync**: (CloudStrategy) Overlays from a remote Config Server.
+1.  **Minimal Baselines**: Ecosystem resilience/observability defaults in `src/core/defaults.go` (zero hardcoded service IPs or ports).
+2.  **File Discovery**: Local YAML files (`CONFIG_PATH` / `SHARED_CONFIG_PATH` / `<profile>.yaml` / `standalone.yaml`).
+3.  **Environment Expansion**: Dynamic replacement of `${VAR}`, `${VAR:default}`, and `${VAR:-default}` tokens in YAML (`ProcessNode`).
+4.  **Pre-Network & Post-Hydration Gates**: Profile IP checks (`CheckProductionIPs` / `CheckTestIPs`), `ValidateMandatoryServices()`, and `ValidateUniquePorts()` fail fast before opening sockets or starting `Watch()`.
+5.  **Remote Sync**: (`CloudStrategy`) Hydrates and continuously streams dynamic `LiveConfig` updates from `config-server`.
 
 ### Read-Copy-Update (RCU) for Performance
-To ensure 100% lock-free reads, the core configuration uses an Atomic Pointer Swap mechanism paired with a writer lock (`writeMu`).
--   **Implementation**: `src/core/config.go` uses `atomic.Pointer[LiveConfig]` for reads (`Get`, `GetCapability`, `GetAddress`) and `writeMu sync.Mutex` to serialize `Set()`, `Delete()`, `Apply()`, and `ReplaceLive()` mutations.
--   **Benefit**: High-concurrency applications can read configuration without any lock contention, while concurrent writers and background full refreshes never overwrite each other.
--   **Dynamic Capability Resolution**: `GetAddress()`, `GetGRPCAddress()`, and `GetRESTAddress()` resolve capabilities added dynamically via `LiveConfig` even when absent from static `Capabilities`.
+To keep reads lock-free, the core configuration uses atomic pointer snapshots paired with a writer lock (`writeMu`):
+-   **Implementation**: `src/core/config.go` and `src/core/capabilities.go` maintain `runtime atomic.Pointer[RuntimeSnapshot]` (bundling `Sections`, `ServerEpoch`, and `Version`), synchronized `LiveConfig atomic.Pointer[map[string]map[string]string]`, and lock-free CAS `capabilities atomic.Pointer[map[string]interface{}]`. Mutations (`Set`, `Delete`, `ReplaceLive`, `ReplaceRemoteSnapshot`, `ApplyRemoteDelta`, `ApplyCommittedMutation`, `ApplyCommittedDeletion`) are serialized under `writeMu sync.Mutex`.
+-   **Benefit**: Readers (`Get`, `GetVersion`, `ResolveCapability`, `GetCapability`, `GetAddress`, `CapabilitiesSnapshot`) execute without lock contention (`Get(section, key)` is zero-allocation per `BenchmarkConfig_Get`), while concurrent writers and background snapshots never overwrite each other.
+-   **Dynamic Capability Resolution**: `GetAddress()`, `GetGRPCAddress()`, and `GetRESTAddress()` resolve capabilities added dynamically via `LiveConfig` even when absent from static `capabilities`.
 
-### Optimistic Concurrency Control (OCC)
+### Optimistic Concurrency Control (OCC) & Write Outcomes
 For sensitive read-modify-write workflows:
--   **Per-Request Opt-in**: Call `cfg.SetWithOCC(updates, expectedVersion)` or `client.UpdateConfigMapWithOCC()`.
--   **Conflict Handling**: Returns `ErrVersionConflict` if the server's monotonic version evolved.
--   **Version Discovery**: `cfg.GetVersion()` exposes the current known server revision.
+-   **Per-Request Opt-in**: Call `cfg.SetWithOutcome(updates, expectedVersion)` / `cfg.SetWithOCC(updates, expectedVersion)` or `client.UpdateConfigMapWithOCC()`.
+-   **Explicit Write Outcomes**: Returns `WriteCommitted` (server **in-memory** `ACK`; disk persistence on `config-server` is async/debounced), `WriteRejected` (e.g., `ErrConfigServerOffline` or `ErrVersionConflict`, with no local mutation), or `WriteLocalOnly` (via standalone strategy or explicit `cfg.SetLocalOnly()`).
+-   **Version Discovery**: `cfg.GetVersion()` and `cfg.GetRuntimeSnapshot()` expose the current known server revision and epoch.
 
 ### Clean Deletion & Convergence
 Deletions are first-class operations:
@@ -53,18 +53,18 @@ Deletions are first-class operations:
 The primary entry point for users. It coordinates the lifecycle of a `Config` instance, managing the active strategy and background sync loops.
 
 ### Network (`src/network`)
-Provides a resilient client built on **safe-socket v0.0.1**. It handles:
--   **Stability**: Uses a 30s deadline to prevent connection loops on local interfaces.
--   **Watch**: Persistent connection for hot-reloads.
--   **Resilience**: Automatic reconnection with jittered exponential backoff.
--   **Sequence Gap Self-Healing & Monotonicity**: Tracks `lastSeenVersion uint64`. Stale/duplicate broadcasts (`version <= lastSeenVersion`) and delayed full-refresh snapshots (`version < lastSeenVersion`) are rejected to prevent rollback. If a sequence gap is detected (`received > lastSeen + 1`), it automatically triggers an out-of-band `FullRefresh()` to guarantee parity.
+Provides a resilient client built on **safe-socket** (`auto-hello:<service>` dual-mode local TCP / remote mTLS). It handles:
+-   **Single Reader & Multiplexed RPC Routing**: One `readLoop` goroutine per active TCP socket dispatches broadcasts/snapshots via `ConfigProtoHandler` and routes `request_id`-correlated direct responses (`GET_SYNC`, `FULL_REFRESH`, `ACK`, `ERROR`) via `requestRouter` (`src/network/request_router.go`).
+-   **Hybrid Timeouts & Bounded RPCs**: Uses `safe-socket` hybrid idle timeouts (`60s` local / `30s` Docker client idle) and bounded RPC context timeouts (`DefaultRequestTimeout = 5s`, configurable via `common.request_timeout_ms`).
+-   **Watch**: Background reconnection supervisor with jittered exponential backoff.
+-   **Epoch & Monotonic Sequence Protection**: Validates `(ServerEpoch, Version)` against `RuntimeSnapshot` (`ReplaceRemoteSnapshot`, `ApplyRemoteDelta`), rejecting stale snapshots/deltas and triggering out-of-band `FullRefreshContext()` on sequence gaps or server epoch changes.
 
 ### Security (`src/secret`)
-Integrates RSA-OAEP decryption with in-memory private key memoization (keyed by `BASTIEN_PRIVATE_KEY` SHA-256 hash or key file path + modification time + size). Values prefixed with `ENC(...)` remain ciphertext at load time and are decrypted on-demand via `Decrypt()` / `DecryptSecret()`, while `ProcessConfigSecrets()` fails fast if any `ENC(...)` token cannot be decrypted.
+Integrates **RSA-2048 OAEP (SHA-256)** decryption with in-memory private key memoization (keyed by `BASTIEN_PRIVATE_KEY` SHA-256 hash or key file path + mtime + size) and root-confined `os.OpenRoot` per-service scoped key lookup (`BASTIEN_KEYS_DIR` / `/etc/bastien/keys/<service>.pem`). Values prefixed with `ENC(...)` remain ciphertext at load time and are decrypted on-demand via `Decrypt()` / `DecryptForService()` / `DecryptSecret()`, while `ProcessConfigSecrets()` fails fast on raw buffers if any `ENC(...)` token cannot be decrypted.
 
 ## Polyglot Support (FFI Bridge)
 The project exports its Go-based logic to other languages through a C-compatible ABI.
-- **CGO Bridge**: `src/cgo_bridge/` manages session handles and memory safety between Go and C.
+- **CGO Bridge**: `src/cgo_bridge/` manages opaque `uintptr` session handles with lock-free atomic per-session reference counting (`ConfigSession`) so `Close()` cancels network activity and drains in-flight callers without holding `FacadeMu`.
 - **Shared Library**: `cmd/libdistconf/main.go` exports the C symbols (e.g., `DistConf_New`, `DistConf_Get`).
 - **Bindings**: Located in `distconf/`, including:
     - **C++**: `distconf/cpp/`

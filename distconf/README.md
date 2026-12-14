@@ -1,6 +1,15 @@
-# DistConf Polyglot SDK
+---
+microservice: obsidian-brain
+type: note
+status: active
+tags:
+- '#service/obsidian-brain'
+- '#type/note'
+- '#state/active'
+- '#zone/3-fleet'
+---# DistConf Polyglot SDK
 
-This directory contains the official language wrappers for the `distributed-config` CGO bridge. These wrappers provide a native, object-oriented interface for non-Go languages while maintaining 100% architectural parity with the Go core.
+This directory contains the official language wrappers for the `distributed-config` CGO bridge, exposing the Go `libdistconf` C ABI across C++, Python, Rust, and VBA.
 
 ## Directory Structure
 
@@ -15,9 +24,10 @@ All wrappers follow the same naming convention and provide the following core me
 
 | Method | Description |
 | :--- | :--- |
-| `New(profile)` | Initializes a new configuration session. |
+| `New(profile)` | Initializes a new configuration session via `NewE` (fails fast if invalid). |
+| `Close()` | Releases the session handle, cancels network activity, and drains active calls. |
 | `Get(section, key)` | Retrieves a configuration value. |
-| `Set(section, key, val)` | Updates a value locally (triggers callbacks). |
+| `Set(section, key, val)` | Executes strategy-aware `SetSingle` (pushes `PUT_SYNC` in `production`/`test`; updates locally in `standalone`/`staging`). |
 | `Sync()` | Forces a refresh from the Config Server. |
 | `ShareConfig(payload)` | Broadcasts state to the entire ecosystem. |
 | `ValidateMandatoryServices()` | Ensures connectivity environment is valid. |
@@ -43,5 +53,4 @@ This generates the necessary binaries in `distconf/libdistconf/libdistconf.so` (
 
 ## Testing
 
-Each language has its own test suite located in its respective directory.
-Refer to the `TESTING.md` in each subfolder for detailed instructions.
+Each compiled/scripted binding (`cpp/`, `python/`, `rust/`) has its own test suite documented in its subfolder `TESTING.md`; VBA setup instructions are in `vba/README.md`.

@@ -1,7 +1,16 @@
-# AGENTS.md: distributed-config
+---
+microservice: obsidian-brain
+type: note
+status: active
+tags:
+- '#service/obsidian-brain'
+- '#type/note'
+- '#state/active'
+- '#zone/3-fleet'
+---# AGENTS.md: distributed-config
 
 ## Service Mission & Architecture Role
-`distributed-config` is the foundational configuration engine of the Bastien-Antigravity ecosystem. It implements layered configuration merging (CLI flags > local YAML > config server > environment variables), secret decryption (`ENC(...)`), real-time bidirectional synchronization with `config-server`, and provides a unified CGO bridge (`libdistconf`) for polyglot consumers (Python, Rust, C++).
+`distributed-config` is the foundational configuration engine of the Bastien-Antigravity ecosystem. It implements layered configuration merging (CLI flags > local YAML > config server > environment variables), secret decryption (`ENC(...)`), real-time bidirectional synchronization with `config-server`, and provides a unified CGO bridge (`libdistconf`) for polyglot consumers (Python, Rust, C++, VBA).
 
 - **Ecosystem Role**: Core engine wrapped by `microservice-toolbox`.
 - **CGO Core**: `src/cgo_bridge` compiles into `libdistconf` for non-Go consumers.
@@ -22,22 +31,22 @@ make build-lib
 ```
 
 ## Internal Architecture & Subsystems
-1. **Core State & RCU (`src/core`)**:
-   - `atomic.Pointer[map[string]map[string]string]` (`LiveConfig`) provides lock-free Copy-On-Write reads (`Get()`).
-   - `PreviewSet` handles delta merging and `"__DELETED__"` sentinel handling to prune deleted keys and empty sections.
-   - `Delete(deletions)` removes specified keys or whole sections atomically.
-2. **Network Client & Protocol Handler (`src/network`)**:
-   - `Client`: Manages persistent `safe-socket` TCP connection, exponential backoff reconnection, and synchronized requests.
-   - `ConfigProtoHandler`: Deserializes `ConfigMsg` envelopes. Tracks `lastSeenVersion uint64`. If a sequence gap is detected (`received > lastSeen + 1`), it automatically triggers an out-of-band `FullRefresh()` snapshot recovery.
-3. **Consistency & OCC Subsystem**:
-   - `GetVersion()`: Returns current known monotonic revision from `config-server`.
-   - `SetWithOCC()` / `UpdateConfigMapWithOCC()`: Attaches `expectedVersion` to `PUT_SYNC`. If the server rejects due to concurrent edit, returns `ErrVersionConflict` (`errors.Is(err, ErrVersionConflict)`).
+1. **Core State, Immutable Capabilities & RCU (`src/core`)**:
+   - `runtime atomic.Pointer[RuntimeSnapshot]` atomically bundles live `Sections`, `ServerEpoch`, and monotonic `Version`, synchronized with `LiveConfig atomic.Pointer[map[string]map[string]string]` for lock-free reads (`Get()`, `GetVersion()`; `Get` is zero-allocation per `BenchmarkConfig_Get`).
+   - Unexported `capabilities atomic.Pointer[map[string]interface{}]` (`src/core/capabilities.go`) provides lock-free CAS immutable capability snapshots (`ReplaceCapabilities`, `MergeCapabilities`, `CapabilitiesSnapshot`, `CapabilityNames`, `LookupCapabilityMap`) and cold-path `ValidateUniquePorts()` endpoint collision enforcement across TCP/gRPC/REST.
+   - `PreviewSet` handles delta merging and `"__DELETED__"` sentinel handling to prune deleted keys and empty sections; `Delete(deletions)` removes specified keys or whole sections atomically under `writeMu`.
+2. **Network Client, Single Reader & Protocol Handler (`src/network`)**:
+   - `Client` (`src/network/client.go`): Manages dual-mode `auto-hello:<service>` `safe-socket` connections with a **single reader loop (`readLoop`) per TCP socket**, exponential backoff reconnection supervision (`Watch()`), and multiplexed `request_id`-correlated RPCs via `requestRouter` (`src/network/request_router.go`) with bounded context timeouts (`DefaultRequestTimeout = 5s` / `common.request_timeout_ms`).
+   - `ConfigProtoHandler` (`src/network/proto_handler.go`): Deserializes `ConfigMsg` envelopes and validates `(ServerEpoch, Version)` against `RuntimeSnapshot` (`ReplaceRemoteSnapshot`, `ApplyRemoteDelta`), rejecting stale snapshots/deltas and triggering out-of-band `FullRefreshContext()` on sequence gaps or server epoch changes.
+3. **Consistency, OCC & Explicit Write Outcomes**:
+   - `GetVersion()` / `GetRuntimeSnapshot()`: Returns current monotonic revision (and server epoch) from `config-server`.
+   - `SetWithOutcome()` / `SetWithOCC()` / `DeleteKeysWithOutcome()` / `DeleteKeysWithOCC()`: Attach `expectedVersion` to `PUT_SYNC` / `DELETE_SYNC` and return `WriteOutcome` (`WriteCommitted`, `WriteRejected`, `WriteLocalOnly`). Server `ACK` (`WriteCommitted`) confirms an **in-memory server commit** (disk persistence on `config-server` is async/debounced); offline distributed writes return `(WriteRejected, ErrConfigServerOffline)` without mutating local state. Intentional process-local overrides use `SetLocalOnly()`. Version mismatches return `ErrVersionConflict`.
 4. **Deletion Subsystem**:
-   - `DeleteKey(sec, key)`, `DeleteKeys(map)`, `DeleteKeysWithOCC(map, ver)` transmit `DELETE_SYNC` to `config-server`.
-   - Server elevates broadcasts to `FULL_REFRESH`, replacing `LiveConfig` entirely via atomic pointer swap (`LiveConfig.Store(&sections)`), guaranteeing zero residual tombstones.
+   - `DeleteKey(sec, key)`, `DeleteKeys(map)`, `DeleteKeysWithOCC(map, ver)`, `DeleteKeysWithOutcome(map, ver)` transmit `DELETE_SYNC` to `config-server`.
+   - Server elevates broadcasts to `FULL_REFRESH`, atomically replacing `RuntimeSnapshot` and `LiveConfig`, guaranteeing zero residual tombstones.
 
 ## AI Development & Integration Guidelines
-1. **Never Break CGO ABI**: When modifying `src/cgo_bridge/bridge.go`, ensure C export signatures remain backwards compatible with Python (`ctypes`) and Rust (`extern "C"`).
+1. **Never Break CGO ABI**: When modifying `cmd/libdistconf/main.go` or `src/cgo_bridge/{initialize,config,networking,security,validation,sanitizer}.go`, preserve backwards-compatible C export signatures for Python (`ctypes`), Rust (`libloading`), C++, and VBA, and maintain `ConfigSession` atomic per-session reference counting so `Close()` cancels network activity and drains active callers without holding `FacadeMu`.
 2. **Capability Access**: `GetCapability(name, &struct)` is the canonical way to fetch capabilities. `GetLocal()` is only for non-synced local block keys.
 3. **Secret Encryption Standard**: `ENC(...)` tokens are decrypted using the ecosystem master key. Plaintext passwords must never be stored.
 4. **Header Ritual**: All Go files MUST adhere to the Triple-Block header standard (`ESSENTIAL PROCESS`, `DATA FLOW`, `KEY PARAMETERS`).

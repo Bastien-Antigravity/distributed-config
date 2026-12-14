@@ -21,15 +21,18 @@ The `CloudStrategy` (in `src/strategies/cloud.go`) is the primary mechanism for 
 ### Consolidation Logic
 To adhere to the **Purger Rule**, `ProductionStrategy`, `StagingStrategy`, and `TestStrategy` all share `CloudStrategy` execution logic (`TestStrategy` delegates to `CloudStrategy` with `Profile: "test"` and `RequireFile: true`). It uses `ReadOnly`, `RequireFile`, and `Profile` to differentiate behavior.
 
-### Loading Hierarchy
+### Loading Hierarchy (`src/strategies/cloud.go`)
 1.  **Local Discovery (Single Disk Read)**: Resolves the profile YAML (or `standalone.yaml` seed) and reads it from disk once, snapshotting file capabilities in memory.
-2.  **Environment Expansion**: Injects `${VAR}` tokens and reserved bootstrap variables (`CF_IP`, `CF_PORT`, `LS_IP`, `LS_PORT`) for Environment-First bootstrapping.
-3.  **Server Baseline**: Connects to the Config Server (`GET_SYNC`), starts the `Watch()` stream, and hydrates server capabilities.
-4.  **Local Override (Authoritative)**: Re-applies the in-memory file snapshot over server data (unless `ResolveConfigPath` fell back to `standalone.yaml` as a seed while connected to `config-server`).
+2.  **Environment Expansion**: Injects `${VAR}` / `${VAR:default}` / `${VAR:-default}` tokens and reserved bootstrap variables (`CF_IP`, `CF_PORT`, `LS_IP`, `LS_PORT`) for Environment-First bootstrapping.
+3.  **Pre-Network Fail-Fast Gate**: Runs profile IP validation (`CheckProductionIPs` / `CheckTestIPs`) and `ValidateUniquePorts()` before opening any TCP socket to `config-server`.
+4.  **Server Baseline (`GET_SYNC`)**: Connects via `auto-hello:<service>` (`GET_SYNC`) and hydrates server capabilities; if `config-server` is temporarily offline in `production`/`staging`, logs a `WARNING` and prepares `NewDisconnectedClient` for background recovery.
+5.  **Local Override (Authoritative)**: Re-applies the in-memory file snapshot over server data (unless `ResolveConfigPath` fell back to `standalone.yaml` as a seed while connected to `config-server`).
+6.  **Post-Hydration Validation Gate**: Enforces profile IP rules, `ValidateMandatoryServices()` (`log_server`, `config_server`), and `ValidateUniquePorts()`.
+7.  **Background Supervisor (`Watch()`)**: Launches the background hot-reload and reconnect supervisor only after all cold-path checks pass.
 
-### Profile-Specific Integrity
--   **Production**: Enforces `CheckProductionIPs` across `ip`, `grpc_ip`, and `rest_ip` endpoints (preventing `127.0.0.2` outside `DOCKER_ENV=true`).
--   **Staging**: Read-Only mode (`ReadOnly: true`). Synchronization (`Sync`), `SetWithOCC`, and deletions are disabled to prevent staging environments from polluting the central config store.
+### Profile-Specific Integrity & Write Semantics
+-   **Production**: Enforces `CheckProductionIPs` across `ip`, `grpc_ip`, and `rest_ip` (preventing `127.0.0.2` outside `DOCKER_ENV=true`). Distributed mutations (`Set`, `SetWithOutcome`, `DeleteKeysWithOutcome`) return `WriteCommitted` on server **in-memory** `ACK` (server disk flush is async/debounced) and return `(WriteRejected, ErrConfigServerOffline)` without local mutation when offline; explicit local overrides require `SetLocalOnly()`.
+-   **Staging**: Read-Only mode (`ReadOnly: true`, `RequireFile: true`). Outbound `Sync()`, `SetWithOutcome`, `SetWithOCC`, and deletions return `WriteRejected`, while legacy `Set()` mutates locally only.
 -   **Test**: Requires a local YAML file (`RequireFile: true`) and enforces `CheckTestIPs` across `ip`, `grpc_ip`, and `rest_ip` when `CHECK_TEST_IPS=true`.
 
 ## 2. Lock-Free Live Config (RCU)
@@ -50,7 +53,7 @@ The library exports its Go core to C/C++, Python, Rust, and VBA.
 
 ## 4. Resilience & Networking
 
--   **SafeSocket Alignment**: Uses `safe-socket v0.0.1`.
--   **Persistent Connections**: The `Watch()` loop maintains a background stream.
--   **Watchdog Timeout**: Configured with a **30-second deadline** to account for high-load scheduling delays while maintaining connection health detection.
+-   **SafeSocket Alignment**: Uses dual-mode `auto-hello:<service>` (`tcp-hello` local / `tls-hello` mTLS) via `safe-socket`.
+-   **Single Reader & Request Routing**: One `readLoop` per socket handles all frames, routing correlated responses by `request_id` (`src/network/request_router.go`) and supervising reconnects in `Watch()`.
+-   **Hybrid Idle & Bounded RPC Timeouts**: Uses `safe-socket` hybrid client idle timeouts (`60s` local / `30s` Docker) and bounded RPC timeouts (`5s` default, configurable via `common.request_timeout_ms`).
 -   **Backoff**: Uses jittered exponential backoff for re-establishing server connections.
