@@ -45,7 +45,7 @@ func extractEndpointIP(capInterface interface{}, key string) (string, bool) {
 // -----------------------------------------------------------------------------
 
 func CheckTestIPs(config *core.Config) error {
-	for name, capInterface := range config.Capabilities {
+	for name, capInterface := range config.CapabilitiesSnapshot() {
 		for _, key := range endpointIPKeys {
 			if ip, ok := extractEndpointIP(capInterface, key); ok {
 				if ip != "" && ip != "127.0.0.2" && ip != "0.0.0.0" && ip != "::" {
@@ -65,7 +65,7 @@ func CheckProductionIPs(config *core.Config) error {
 	if os.Getenv("DOCKER_ENV") == "true" {
 		return nil
 	}
-	for name, capInterface := range config.Capabilities {
+	for name, capInterface := range config.CapabilitiesSnapshot() {
 		for _, key := range endpointIPKeys {
 			if ip, ok := extractEndpointIP(capInterface, key); ok && ip == "127.0.0.2" {
 				return fmt.Errorf("production integrity failure: %s %s cannot be 127.0.0.2 (Test IP detected)", name, key)

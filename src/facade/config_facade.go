@@ -2,12 +2,14 @@ package facade
 
 // =============================================================================
 // ESSENTIAL PROCESS:
-// Primary developer-facing Config facade wrapping core data structures, active
-// strategy lifecycle, network proto handlers, and live callback dispatching.
+// Primary developer-facing Config facade wrapping core atomic data structures,
+// active strategy lifecycle, network proto handlers, and live callback dispatching.
+// Boundary Failure Policy: NewConfigE fails fast on strategy creation, profile load,
+// or mandatory synchronization errors while permitting intentional offline cloud boot.
 //
 // DATA FLOW:
-// 1. Input: Profile string ("standalone", "test", "staging", "production") and file overrides.
-// 2. Logic: Coordinates factory strategy loading, RCU atomic state, and event listener hooks.
+// 1. Input: Profile string ("standalone", "test", "staging", "production") and overrides.
+// 2. Logic: Coordinates factory strategy loading, RCU atomic state, write outcomes, and hooks.
 // 3. Output: Encapsulated *Config facade ready for client microservice consumption.
 //
 // KEY PARAMETERS:
@@ -17,8 +19,8 @@ package facade
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/Bastien-Antigravity/distributed-config/src/core"
@@ -31,9 +33,7 @@ import (
 
 // -----------------------------------------------------------------------------
 
-// Facade Config Struct
-// -----------------------------------------------------------------------------
-
+// Config is the primary developer-facing configuration facade.
 type Config struct {
 	*core.Config
 	strategy interfaces.ConfigStrategy
@@ -43,52 +43,64 @@ type Config struct {
 	ParentOnLiveConfUpdate func(map[string]map[string]string)
 }
 
-// NewConfig initializes the configuration based on the requested Profile logic.
-// profile: standalone | test | staging | production
 // -----------------------------------------------------------------------------
 
-func NewConfig(profile string) *Config {
+// NewConfigE initializes the configuration based on profile and fails fast on any startup error.
+// Intentional offline cloud boot remains permitted when CloudStrategy.Load succeeds with a valid seed.
+func NewConfigE(profile string) (*Config, error) {
 	cfgData := core.NewDefaultConfig()
-	cfgData.Logger = utils.EnsureSafeLogger(nil) // Default to no-op if not explicitly set later
+	cfgData.Logger = utils.EnsureSafeLogger(nil)
 
 	configWrapper := &Config{
 		Config: cfgData,
 	}
 
+	profile = strings.TrimSpace(profile)
 	cfgData.Logger.Info("Initializing Config with Profile: %s", profile)
 
-	// 1. Get Strategy
-	profile = strings.TrimSpace(profile)
 	strategy, err := factory.NewStrategy(profile)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Critical Error: %v\n", err)
-		return configWrapper
+		return nil, fmt.Errorf("distributed-config: create strategy %q: %w", profile, err)
 	}
-
 	if strategy == nil {
-		panic(fmt.Sprintf("distributed-config: Factory returned nil strategy for profile '%s'", profile))
+		return nil, fmt.Errorf("distributed-config: strategy factory returned nil for profile %q", profile)
 	}
 
-	// 2. Load
-	if err := strategy.Load(configWrapper.Config); err != nil {
-		fmt.Fprintf(os.Stderr, "Config Load Error: %v\n", err)
-		// Strategy might have generated a skeleton or missing file.
-		return configWrapper
-	}
-
-	// 3. Sync
-	if err := strategy.Sync(configWrapper.Config); err != nil {
-		fmt.Fprintf(os.Stderr, "Config Sync Warning: %v\n", err)
-	}
-
-	// 4. Store Handler and Strategy for manual sync/wiring
-	configWrapper.handler = strategy.GetHandler()
 	configWrapper.strategy = strategy
 
-	return configWrapper
+	if err := strategy.Load(configWrapper.Config); err != nil {
+		_ = strategy.Close()
+		configWrapper.strategy = nil
+		return nil, fmt.Errorf("distributed-config: load profile %q: %w", profile, err)
+	}
+
+	configWrapper.handler = strategy.GetHandler()
+
+	if err := strategy.Sync(configWrapper.Config); err != nil && !errors.Is(err, core.ErrConfigServerOffline) {
+		_ = strategy.Close()
+		configWrapper.strategy = nil
+		configWrapper.handler = nil
+		return nil, fmt.Errorf("distributed-config: synchronize profile %q: %w", profile, err)
+	}
+
+	return configWrapper, nil
 }
 
-// Callbacks & Helpers
+// -----------------------------------------------------------------------------
+
+// NewConfig initializes the configuration based on the requested profile.
+// Deprecated: prefer NewConfigE to handle cold-path initialization failures explicitly.
+func NewConfig(profile string) *Config {
+	cfg, err := NewConfigE(profile)
+	if err != nil {
+		fallback := core.NewDefaultConfig()
+		fallback.Logger = utils.EnsureSafeLogger(nil)
+		fallback.Logger.Error("Config initialization error (%s): %v", profile, err)
+		return &Config{Config: fallback}
+	}
+	return cfg
+}
+
 // -----------------------------------------------------------------------------
 
 // GetVersion returns the last seen server configuration version.
@@ -112,28 +124,26 @@ func (config *Config) OnRegistryUpdate(onRegistryUpdateFn func(map[string][]stri
 	}
 }
 
-// Set overrides the core.Config.Set to trigger local callbacks and global synchronization.
 // -----------------------------------------------------------------------------
+
+// Set overrides core.Config.Set to trigger local callbacks and global synchronization.
 func (config *Config) Set(updates map[string]map[string]string) error {
 	if config.strategy != nil {
 		if err := config.strategy.Set(config.Config, updates); err != nil {
 			config.Logger.Error("Strategy.Set failed: %v", err)
-			return err // Abort local callback on failure and return error
+			return err
 		}
 
 		// Single Source of Truth Eventing:
-		// If pushing to a central server, we rely on the Watch() listener to
-		// catch the server's BROADCAST_SYNC to trigger observers safely.
+		// If pushing to a central server, Watch() delivers BROADCAST_SYNC to observers.
 		name := config.strategy.Name()
 		if name == "production" || name == "test" {
 			return nil
 		}
 	} else {
-		// Fallback for cases where strategy is missing (should not happen in normal usage)
 		config.Config.Set(updates)
 	}
 
-	// Trigger local callback for UI consistency (Standalone & Staging)
 	if config.ParentOnLiveConfUpdate != nil {
 		config.ParentOnLiveConfUpdate(*config.LiveConfig.Load())
 	}
@@ -152,46 +162,47 @@ func (config *Config) SetSingle(section, key, value string) error {
 // SetWithOCC updates configuration with optimistic concurrency control.
 // Returns ErrVersionConflict if expectedVersion does not match server version.
 func (config *Config) SetWithOCC(updates map[string]map[string]string, expectedVersion uint64) error {
+	_, err := config.SetWithOutcome(updates, expectedVersion)
+	return err
+}
+
+// SetWithOutcome updates configuration with OCC and returns an explicit WriteOutcome.
+func (config *Config) SetWithOutcome(updates map[string]map[string]string, expectedVersion uint64) (core.WriteOutcome, error) {
 	if config.strategy != nil {
-		if err := config.strategy.SetWithOCC(config.Config, updates, expectedVersion); err != nil {
-			config.Logger.Error("Strategy.SetWithOCC failed: %v", err)
-			return err
+		outcome, err := config.strategy.SetWithOutcome(config.Config, updates, expectedVersion)
+		if err != nil {
+			config.Logger.Error("Strategy.SetWithOutcome failed (%s): %v", outcome.String(), err)
+			return outcome, err
 		}
-		name := config.strategy.Name()
-		if name == "production" || name == "test" {
-			return nil
+		if outcome == core.WriteLocalOnly && config.ParentOnLiveConfUpdate != nil {
+			config.ParentOnLiveConfUpdate(*config.LiveConfig.Load())
 		}
-	} else {
-		config.Config.Set(updates)
+		return outcome, nil
 	}
 
+	config.Config.Set(updates)
 	if config.ParentOnLiveConfUpdate != nil {
 		config.ParentOnLiveConfUpdate(*config.LiveConfig.Load())
 	}
-	return nil
+	return core.WriteLocalOnly, nil
+}
+
+// SetLocalOnly explicitly applies a local process-only configuration override without
+// claiming distributed persistence to config-server.
+func (config *Config) SetLocalOnly(updates map[string]map[string]string) (core.WriteOutcome, error) {
+	config.Config.Set(updates)
+	if config.ParentOnLiveConfUpdate != nil {
+		config.ParentOnLiveConfUpdate(*config.LiveConfig.Load())
+	}
+	return core.WriteLocalOnly, nil
 }
 
 // -----------------------------------------------------------------------------
 
 // DeleteKeys removes specified section keys from live configuration and syncs to server.
 func (config *Config) DeleteKeys(deletions map[string][]string) error {
-	if config.strategy != nil {
-		if err := config.strategy.DeleteKeys(config.Config, deletions); err != nil {
-			config.Logger.Error("Strategy.DeleteKeys failed: %v", err)
-			return err
-		}
-		name := config.strategy.Name()
-		if name == "production" || name == "test" {
-			return nil
-		}
-	} else {
-		config.Config.Delete(deletions)
-	}
-
-	if config.ParentOnLiveConfUpdate != nil {
-		config.ParentOnLiveConfUpdate(*config.LiveConfig.Load())
-	}
-	return nil
+	_, err := config.DeleteKeysWithOutcome(deletions, 0)
+	return err
 }
 
 // -----------------------------------------------------------------------------
@@ -199,23 +210,29 @@ func (config *Config) DeleteKeys(deletions map[string][]string) error {
 // DeleteKeysWithOCC removes specified section keys with OCC validation.
 // Returns ErrVersionConflict if expectedVersion does not match server version.
 func (config *Config) DeleteKeysWithOCC(deletions map[string][]string, expectedVersion uint64) error {
+	_, err := config.DeleteKeysWithOutcome(deletions, expectedVersion)
+	return err
+}
+
+// DeleteKeysWithOutcome removes specified section keys with OCC and returns an explicit WriteOutcome.
+func (config *Config) DeleteKeysWithOutcome(deletions map[string][]string, expectedVersion uint64) (core.WriteOutcome, error) {
 	if config.strategy != nil {
-		if err := config.strategy.DeleteKeysWithOCC(config.Config, deletions, expectedVersion); err != nil {
-			config.Logger.Error("Strategy.DeleteKeysWithOCC failed: %v", err)
-			return err
+		outcome, err := config.strategy.DeleteKeysWithOutcome(config.Config, deletions, expectedVersion)
+		if err != nil {
+			config.Logger.Error("Strategy.DeleteKeysWithOutcome failed (%s): %v", outcome.String(), err)
+			return outcome, err
 		}
-		name := config.strategy.Name()
-		if name == "production" || name == "test" {
-			return nil
+		if outcome == core.WriteLocalOnly && config.ParentOnLiveConfUpdate != nil {
+			config.ParentOnLiveConfUpdate(*config.LiveConfig.Load())
 		}
-	} else {
-		config.Config.Delete(deletions)
+		return outcome, nil
 	}
 
+	config.Config.Delete(deletions)
 	if config.ParentOnLiveConfUpdate != nil {
 		config.ParentOnLiveConfUpdate(*config.LiveConfig.Load())
 	}
-	return nil
+	return core.WriteLocalOnly, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -227,8 +244,9 @@ func (config *Config) DeleteKey(section, key string) error {
 	})
 }
 
-// Sync manually triggers a refresh from the underlying strategy (e.g. Config Server).
 // -----------------------------------------------------------------------------
+
+// Sync manually triggers a refresh from the underlying strategy (e.g. Config Server).
 func (config *Config) Sync() error {
 	if config.strategy == nil {
 		return fmt.Errorf("no strategy associated with this configuration")
@@ -252,8 +270,9 @@ func (config *Config) Reload() error {
 	return nil
 }
 
-// Close shuts down any active resources associated with the configuration strategy.
 // -----------------------------------------------------------------------------
+
+// Close shuts down any active resources associated with the configuration strategy.
 func (config *Config) Close() error {
 	if config.strategy != nil {
 		return config.strategy.Close()
@@ -261,9 +280,10 @@ func (config *Config) Close() error {
 	return nil
 }
 
+// -----------------------------------------------------------------------------
+
 // ShareConfig overrides core.Config.ShareConfig to ensure updates are synchronized
 // according to the current strategy (e.g., pushed to Config Server in Production).
-// -----------------------------------------------------------------------------
 func (config *Config) ShareConfig(payload interface{}) error {
 	updates, err := core.ParseSharePayload(payload)
 	if err != nil {
@@ -283,12 +303,16 @@ func (config *Config) ShareConfigWithOCC(payload interface{}, expectedVersion ui
 	return config.SetWithOCC(updates, expectedVersion)
 }
 
+// -----------------------------------------------------------------------------
+
 // ApplyFileOverride loads a YAML file, expands environment variables, and merges standard
 // sections into the current configuration. It returns the 'local' section as a JSON string
 // to be managed by the calling AppConfig wrapper.
-// -----------------------------------------------------------------------------
 func (config *Config) ApplyFileOverride(filePath string) (string, error) {
 	if err := loader.LoadYAML(filePath, config.Config); err != nil {
+		return "", fmt.Errorf("failed to apply override file: %w", err)
+	}
+	if err := config.Config.ValidateUniquePorts(); err != nil {
 		return "", fmt.Errorf("failed to apply override file: %w", err)
 	}
 

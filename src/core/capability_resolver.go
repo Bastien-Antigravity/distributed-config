@@ -30,12 +30,13 @@ import (
 func (c *Config) ResolveCapability(key string) (map[string]interface{}, error) {
 	mergedMap := make(map[string]interface{})
 
-	if c.Capabilities != nil {
-		if val, ok := c.Capabilities[key]; ok && val != nil {
+	caps := c.capabilitiesReadOnly()
+	if caps != nil {
+		if val, ok := caps[key]; ok && val != nil {
 			switch capMap := val.(type) {
 			case map[string]interface{}:
 				for k, v := range capMap {
-					mergedMap[k] = v
+					mergedMap[k] = cloneValue(v)
 				}
 			case map[string]string:
 				for k, v := range capMap {
@@ -45,9 +46,8 @@ func (c *Config) ResolveCapability(key string) (map[string]interface{}, error) {
 		}
 	}
 
-	ptr := c.LiveConfig.Load()
-	if ptr != nil {
-		live := *ptr
+	live := c.currentSections()
+	if live != nil {
 		if overrides, ok := live[key]; ok {
 			for k, v := range overrides {
 				switch mergedMap[k].(type) {
@@ -87,7 +87,7 @@ func (c *Config) ResolveCapability(key string) (map[string]interface{}, error) {
 			trimmedAdvIP := strings.TrimSpace(advIP)
 			mergedMap["ip"] = trimmedAdvIP
 			for _, subHostKey := range []string{"grpc_ip", "rest_ip"} {
-				if existing, exists := mergedMap[subHostKey].(string); exists && isWildcardBindIP(existing) {
+				if existing, exists := mergedMap[subHostKey].(string); exists && IsWildcardBindIP(existing) {
 					mergedMap[subHostKey] = trimmedAdvIP
 				}
 			}
@@ -107,8 +107,8 @@ func (c *Config) ResolveCapability(key string) (map[string]interface{}, error) {
 
 // GetCapability extracts a specific capability dictionary and unmarshals it into the target struct.
 func (c *Config) GetCapability(key string, target interface{}) error {
-	if c.Capabilities != nil {
-		if val, ok := c.Capabilities[key]; ok && val != nil {
+	if caps := c.capabilitiesReadOnly(); caps != nil {
+		if val, ok := caps[key]; ok && val != nil {
 			switch val.(type) {
 			case map[string]interface{}, map[string]string:
 			default:
@@ -183,8 +183,9 @@ func (c *Config) GetRESTAddress(capability string) (string, error) {
 
 // -----------------------------------------------------------------------------
 
-func isWildcardBindIP(ip string) bool {
-	trimmed := strings.TrimSpace(ip)
+// IsWildcardBindIP reports whether ip represents an unspecified wildcard bind address (0.0.0.0, ::, or [::]).
+func IsWildcardBindIP(ip string) bool {
+	trimmed := strings.Trim(strings.TrimSpace(ip), "[]")
 	return trimmed == "0.0.0.0" || trimmed == "::"
 }
 
@@ -215,10 +216,11 @@ func (c *Config) isOwnCapability(capability string) bool {
 // -----------------------------------------------------------------------------
 
 func (c *Config) getStaticCapabilityField(capability, key string) string {
-	if c.Capabilities == nil {
+	caps := c.capabilitiesReadOnly()
+	if caps == nil {
 		return ""
 	}
-	capRaw, ok := c.Capabilities[capability]
+	capRaw, ok := caps[capability]
 	if !ok {
 		return ""
 	}
@@ -253,7 +255,7 @@ func (c *Config) getCapabilityField(capability, key string) string {
 // -----------------------------------------------------------------------------
 
 func (c *Config) getListenHostField(capability, key string) string {
-	if staticVal := c.getStaticCapabilityField(capability, key); isWildcardBindIP(staticVal) {
+	if staticVal := c.getStaticCapabilityField(capability, key); IsWildcardBindIP(staticVal) {
 		return strings.TrimSpace(staticVal)
 	}
 	return c.getCapabilityField(capability, key)
@@ -262,7 +264,8 @@ func (c *Config) getListenHostField(capability, key string) string {
 // -----------------------------------------------------------------------------
 
 func (c *Config) getAddr(capability, hostKey, portKey string) (string, error) {
-	_, hasStatic := c.Capabilities[capability]
+	caps := c.capabilitiesReadOnly()
+	_, hasStatic := caps[capability]
 	hasLivePort := c.getCapabilityField(capability, portKey) != ""
 	hasLiveHost := c.getCapabilityField(capability, hostKey) != "" ||
 		c.getCapabilityField(capability, "ip") != "" ||
@@ -272,7 +275,7 @@ func (c *Config) getAddr(capability, hostKey, portKey string) (string, error) {
 		c.getCapabilityField(capability, "advertise_ip") != ""
 
 	if !hasStatic && !hasLivePort && !hasLiveHost {
-		if c.Capabilities == nil {
+		if caps == nil {
 			return "", fmt.Errorf("no capabilities found and no live override for %s", capability)
 		}
 		return "", fmt.Errorf("capability %s not found", capability)
@@ -296,7 +299,7 @@ func (c *Config) getAddr(capability, hostKey, portKey string) (string, error) {
 			}
 		} else {
 			directHost := c.getCapabilityField(capability, hostKey)
-			if !isConcreteHost(directHost) || isWildcardBindIP(directHost) {
+			if !isConcreteHost(directHost) || IsWildcardBindIP(directHost) {
 				if advIP := c.getCapabilityField(capability, "advertise_ip"); isConcreteHost(advIP) {
 					host = strings.TrimSpace(advIP)
 				}
@@ -307,7 +310,7 @@ func (c *Config) getAddr(capability, hostKey, portKey string) (string, error) {
 	if host == "" {
 		host = c.getListenHostField(capability, hostKey)
 		if hostKey != "ip" && c.getStaticCapabilityField(capability, hostKey) == "" {
-			if staticIP := c.getStaticCapabilityField(capability, "ip"); isWildcardBindIP(staticIP) {
+			if staticIP := c.getStaticCapabilityField(capability, "ip"); IsWildcardBindIP(staticIP) {
 				host = strings.TrimSpace(staticIP)
 			}
 		}
@@ -325,5 +328,5 @@ func (c *Config) getAddr(capability, hostKey, portKey string) (string, error) {
 		return "", fmt.Errorf("port key %s missing or empty in capability %s", portKey, capability)
 	}
 
-	return net.JoinHostPort(host, port), nil
+	return net.JoinHostPort(strings.Trim(host, "[]"), port), nil
 }

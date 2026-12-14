@@ -2,21 +2,29 @@ package network
 
 // =============================================================================
 // ESSENTIAL PROCESS:
-// safe-socket network client managing TCP connection lifecycle, exponential
-// backoff reconnection, and real-time bidirectional synchronization with config-server.
+// safe-socket network client managing a single reader loop per active TCP connection,
+// request_id-correlated pending RPC multiplexing, bounded context timeouts, and
+// exponential-backoff background reconnection supervision with config-server.
+// Boundary Failure Policy: Bounded request timeouts (default 5s), immediate caller
+// wakeup on disconnect/close, and Retry-Backoff reconnection in Watch().
 //
 // DATA FLOW:
-// 1. Input: TCP byte streams from config-server containing framed protobuf messages.
-// 2. Logic: Uses safe-socket client socket; deserializes payloads through ConfigProtoHandler.
-// 3. Output: Dispatches configuration updates to local atomic state and sends client update requests.
+// 1. Input: Framed protobuf ConfigMsg streams read exclusively by readLoop(conn).
+// 2. Logic: Routes direct responses by request_id to waiting callers and dispatches
+//    server-initiated broadcasts/snapshots through ConfigProtoHandler.
+// 3. Output: Updated *core.Config snapshots and correlated RPC acknowledgements.
 //
 // KEY PARAMETERS:
 // - addr: Target config-server endpoint string (host:port).
+// - RequestTimeout: Default timeout applied by non-context convenience RPC wrappers.
 // =============================================================================
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,20 +39,41 @@ import (
 
 // -----------------------------------------------------------------------------
 
-// Client provides an interface to interact with the Config Server.
+// DefaultRequestTimeout bounds RPC waits on convenience methods without an explicit context.
+const DefaultRequestTimeout = core.DefaultRequestTimeout
+
+// Client provides a multiplexed, single-reader interface to config-server.
 type Client struct {
-	addr      string
-	sock      safesocket.Socket
-	Handler   *ConfigProtoHandler
-	quit      chan struct{}
-	closeOnce sync.Once
-	backoff   *Backoff
-	mu        sync.RWMutex
-	watching  atomic.Bool
-	syncMu    sync.Mutex
+	// Transport & Wire Codec
+	addr           string
+	conn           *clientConn
+	Handler        *ConfigProtoHandler
+	RequestTimeout time.Duration
+
+	// Lifecycle & Reconnect Supervision
+	mu              sync.RWMutex
+	quit            chan struct{}
+	closeOnce       sync.Once
+	backoff         *Backoff
+	watching        atomic.Bool
+	refreshInFlight atomic.Bool
+	reconnectCh     chan struct{}
+	wg              sync.WaitGroup
+
+	// Multiplexed RPC Request/Response Correlation
+	router requestRouter
 }
 
 // -----------------------------------------------------------------------------
+
+func resolveRequestTimeout(cfg *core.Config) time.Duration {
+	if cfg != nil && strings.TrimSpace(cfg.Common.RequestTimeoutMS) != "" {
+		if ms, err := strconv.Atoi(strings.TrimSpace(cfg.Common.RequestTimeoutMS)); err == nil && ms > 0 {
+			return time.Duration(ms) * time.Millisecond
+		}
+	}
+	return DefaultRequestTimeout
+}
 
 // NewDisconnectedClient initializes a Config Client ready for background Watch() recovery
 // without requiring an immediate open TCP socket on cold startup.
@@ -52,16 +81,30 @@ func NewDisconnectedClient(addr string, config *core.Config) *Client {
 	h := NewConfigHandler("ClientHandler", config)
 
 	c := &Client{
-		addr:    addr,
-		Handler: h,
-		quit:    make(chan struct{}),
-		backoff: NewBackoff(config),
+		addr:           addr,
+		Handler:        h,
+		RequestTimeout: resolveRequestTimeout(config),
+		quit:           make(chan struct{}),
+		backoff:        NewBackoff(config),
+		reconnectCh:    make(chan struct{}, 1),
+		router: requestRouter{
+			prefix:  generateClientPrefix(),
+			pending: make(map[string]*pendingRequest),
+		},
 	}
 
 	h.SetOnGapDetected(func(expected, received uint64) {
-		config.Logger.Warning("Client: Sequence gap detected (expected %d, got %d). Triggering FullRefresh...", expected, received)
+		if config != nil && config.Logger != nil {
+			config.Logger.Warning("Client: Sequence gap or epoch mismatch detected (expected %d, got %d). Triggering FullRefresh...", expected, received)
+		}
+		if !c.refreshInFlight.CompareAndSwap(false, true) {
+			return
+		}
 		go func() {
-			_, _ = c.FullRefresh()
+			defer c.refreshInFlight.Store(false)
+			ctx, cancel := context.WithTimeout(context.Background(), c.effectiveTimeout())
+			defer cancel()
+			_, _ = c.FullRefreshContext(ctx)
 		}()
 	})
 
@@ -70,7 +113,7 @@ func NewDisconnectedClient(addr string, config *core.Config) *Client {
 
 // -----------------------------------------------------------------------------
 
-// NewClient creates a new Config Client and connects to the server.
+// NewClient creates a new Config Client, connects to config-server, and starts its single reader loop.
 func NewClient(addr string, config *core.Config) (*Client, error) {
 	c := NewDisconnectedClient(addr, config)
 	if err := c.connect(); err != nil {
@@ -81,18 +124,49 @@ func NewClient(addr string, config *core.Config) (*Client, error) {
 
 // -----------------------------------------------------------------------------
 
-// connect establishes the connection and completes the auto-hello handshake (tcp-hello local, tls-hello remote).
+func (c *Client) effectiveTimeout() time.Duration {
+	if c.RequestTimeout > 0 {
+		return c.RequestTimeout
+	}
+	return DefaultRequestTimeout
+}
+
+func (c *Client) currentConn() *clientConn {
+	c.mu.RLock()
+	conn := c.conn
+	c.mu.RUnlock()
+	return conn
+}
+
+func (c *Client) signalReconnect() {
+	if c.reconnectCh == nil {
+		return
+	}
+	select {
+	case c.reconnectCh <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Client) detachConn(conn *clientConn) {
+	c.mu.Lock()
+	if c.conn == conn {
+		c.conn = nil
+	}
+	c.mu.Unlock()
+}
+
+// -----------------------------------------------------------------------------
+
+// connect establishes the connection, completes the auto-hello handshake, and starts the sole per-connection reader loop.
 func (c *Client) connect() error {
-	// 1. Determine Identity from Config
 	identity := c.Handler.parentConfig.Common.Name
 	if identity == "" {
 		identity = "distributed-config-client"
 	}
 
-	// 2. Build Profile String (syntax: profile:identity)
 	profile := fmt.Sprintf("auto-hello:%s", identity)
 
-	// 3. Determine Public IP for handshake identity metadata
 	publicIP := c.Handler.parentConfig.Common.PublicIP
 	if publicIP == "" {
 		publicIP = "127.0.0.1"
@@ -103,7 +177,9 @@ func (c *Client) connect() error {
 
 	client, err := safesocket.CreateWithConfig(profile, c.addr, sockCfg, "client", false)
 	if err != nil {
-		c.Handler.parentConfig.Logger.Error("Client: Failed to create socket to %s (using safe-socket): %v", c.addr, err)
+		if c.Handler.parentConfig != nil && c.Handler.parentConfig.Logger != nil {
+			c.Handler.parentConfig.Logger.Error("Client: Failed to create socket to %s (using safe-socket): %v", c.addr, err)
+		}
 		return err
 	}
 
@@ -112,27 +188,81 @@ func (c *Client) connect() error {
 		return err
 	}
 
+	newConn := &clientConn{
+		sock: client,
+		done: make(chan struct{}),
+	}
+
 	c.mu.Lock()
-	select {
-	case <-c.quit:
-		c.mu.Unlock()
-		_ = client.Close()
-		return fmt.Errorf("client closed")
-	default:
+	if c.quit != nil {
+		select {
+		case <-c.quit:
+			c.mu.Unlock()
+			_ = client.Close()
+			return errors.New("client closed")
+		default:
+		}
 	}
-	if c.sock != nil {
-		_ = c.sock.Close()
-	}
-	c.sock = client
+	oldConn := c.conn
+	c.conn = newConn
+	c.wg.Add(1)
 	c.mu.Unlock()
+
+	if oldConn != nil {
+		_ = oldConn.close()
+		c.router.failForConn(oldConn, errors.New("connection replaced"))
+	}
+
+	go c.readLoop(newConn)
 	return nil
 }
 
 // -----------------------------------------------------------------------------
 
+func (c *Client) readLoop(conn *clientConn) {
+	defer c.wg.Done()
+	defer func() {
+		_ = conn.close()
+		c.detachConn(conn)
+		c.router.failForConn(conn, fmt.Errorf("connection to %s closed", c.addr))
+		c.signalReconnect()
+	}()
+
+	for {
+		if c.quit != nil {
+			select {
+			case <-c.quit:
+				return
+			case <-conn.done:
+				return
+			default:
+			}
+		}
+
+		data, err := conn.sock.Receive()
+		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				continue
+			}
+			return
+		}
+		if len(data) > 0 {
+			_ = c.Handler.handleIncoming(data, func(msg *pb.ConfigMsg, respErr error) {
+				c.router.deliver(conn, msg, respErr)
+			})
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+
 func extractLocalTLSForClient(cfg *core.Config, identity string) (certFile, keyFile, caFile, tlsMode string) {
-	if cfg == nil || cfg.Local == nil {
+	if cfg == nil {
 		return "", "", "", ""
+	}
+	fallbackMode := strings.TrimSpace(cfg.Common.TLSMode)
+	if cfg.Local == nil {
+		return "", "", "", fallbackMode
 	}
 	extractMap := func(raw interface{}) map[string]interface{} {
 		switch m := raw.(type) {
@@ -159,7 +289,11 @@ func extractLocalTLSForClient(cfg *core.Config, identity string) (certFile, keyF
 			}
 			return ""
 		}
-		return strVal("cert_file"), strVal("key_file"), strVal("ca_file"), strVal("mode")
+		mode := strVal("mode")
+		if mode == "" {
+			mode = fallbackMode
+		}
+		return strVal("cert_file"), strVal("key_file"), strVal("ca_file"), mode
 	}
 
 	candidates := []string{identity}
@@ -182,92 +316,99 @@ func extractLocalTLSForClient(cfg *core.Config, identity string) (certFile, keyF
 	if tlsMap := extractMap(cfg.Local["tls"]); tlsMap != nil {
 		return readTLSBlock(tlsMap)
 	}
-	return "", "", "", ""
+	return "", "", "", fallbackMode
 }
 
 // -----------------------------------------------------------------------------
 
-// Close closes the connection and stops the background listener.
+// Close cancels pending requests, closes the active socket, and awaits reader/supervisor exit.
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
-		close(c.quit)
+		if c.quit != nil {
+			close(c.quit)
+		}
 	})
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.sock != nil {
-		err := c.sock.Close()
-		c.sock = nil
-		return err
+	active := c.conn
+	c.conn = nil
+	c.mu.Unlock()
+
+	var closeErr error
+	if active != nil {
+		closeErr = active.close()
 	}
-	return nil
+	c.router.failAll(errors.New("client closed"))
+	c.wg.Wait()
+	return closeErr
 }
 
 // -----------------------------------------------------------------------------
 
-// Watch starts a background goroutine to handle asynchronous updates (BROADCASTs).
+// Watch starts the connection supervisor goroutine that reconnects with exponential backoff
+// and re-synchronizes authoritative state on reconnect without calling Receive() directly.
 func (c *Client) Watch() {
+	if c.quit != nil {
+		select {
+		case <-c.quit:
+			return
+		default:
+		}
+	}
 	if !c.watching.CompareAndSwap(false, true) {
 		return
 	}
 
+	c.wg.Add(1)
 	go func() {
-		defer c.watching.Store(false)
+		defer func() {
+			c.watching.Store(false)
+			c.wg.Done()
+		}()
+
 		attempt := 0
 		for {
+			if c.quit != nil {
+				select {
+				case <-c.quit:
+					return
+				default:
+				}
+			}
+
+			if c.currentConn() != nil {
+				select {
+				case <-c.quit:
+					return
+				case <-c.reconnectCh:
+				}
+				continue
+			}
+
+			delay := c.backoff.GetDelay(attempt)
+			if c.Handler != nil && c.Handler.parentConfig != nil && c.Handler.parentConfig.Logger != nil {
+				c.Handler.parentConfig.Logger.Info("Client: Connection lost. Retrying in %v...", delay)
+			}
 			select {
+			case <-time.After(delay):
 			case <-c.quit:
 				return
-			default:
-				c.mu.RLock()
-				sock := c.sock
-				c.mu.RUnlock()
+			}
 
-				if sock == nil {
-					// Try to reconnect
-					delay := c.backoff.GetDelay(attempt)
-					c.Handler.parentConfig.Logger.Info("Client: Connection lost. Retrying in %v...", delay)
-					select {
-					case <-time.After(delay):
-					case <-c.quit:
-						return
-					}
-					if err := c.connect(); err == nil {
-						c.Handler.parentConfig.Logger.Info("Client: Reconnected to %s", c.addr)
-						attempt = 0
-						// Reset session version before GET_SYNC so a restarted config-server with lower revision is accepted
-						c.Handler.ResetSessionVersion()
-						// Re-sync after reconnection (send GET_SYNC; the main Watch loop will receive and process it)
-						c.mu.RLock()
-						reconnectedSock := c.sock
-						c.mu.RUnlock()
-						if reconnectedSock != nil {
-							if syncData, err := c.Handler.HandleOutgoing(pb.ConfigMsg_GET_SYNC, nil); err == nil {
-								_ = reconnectedSock.Send(syncData)
-							}
-						}
-					} else {
-						attempt++
-					}
-					continue
+			if err := c.connect(); err == nil {
+				if c.Handler != nil && c.Handler.parentConfig != nil && c.Handler.parentConfig.Logger != nil {
+					c.Handler.parentConfig.Logger.Info("Client: Reconnected to %s", c.addr)
 				}
+				attempt = 0
 
-				data, err := sock.Receive()
-				if err != nil {
-					if ne, ok := err.(net.Error); ok && ne.Timeout() {
-						continue
-					}
-					// Connection likely closed or failed
-					c.mu.Lock()
-					if c.sock == sock {
-						_ = c.sock.Close()
-						c.sock = nil
-					}
-					c.mu.Unlock()
-					continue
+				syncCtx, cancel := context.WithTimeout(context.Background(), c.effectiveTimeout())
+				_, syncErr := c.GetConfigContext(syncCtx)
+				cancel()
+				if syncErr != nil && c.Handler != nil && c.Handler.parentConfig != nil && c.Handler.parentConfig.Logger != nil {
+					c.Handler.parentConfig.Logger.Warning("Client: Post-reconnect GET_SYNC failed: %v", syncErr)
 				}
-				if len(data) > 0 {
-					_ = c.Handler.HandleIncoming(data)
-				}
+			} else {
+				attempt++
 			}
 		}
 	}()
@@ -275,83 +416,83 @@ func (c *Client) Watch() {
 
 // -----------------------------------------------------------------------------
 
-// GetConfig fetches configuration from the server.
-func (c *Client) GetConfig() (*core.Config, error) {
-	return c.requestSync(pb.ConfigMsg_GET_SYNC)
-}
+func (c *Client) request(ctx context.Context, cmd pb.ConfigMsg_Cmd, payload interface{}, version uint64) (*pb.ConfigMsg, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
-// FullRefresh explicitly requests the full configuration from the server.
-func (c *Client) FullRefresh() (*core.Config, error) {
-	return c.requestSync(pb.ConfigMsg_FULL_REFRESH)
-}
+	conn := c.currentConn()
+	if conn == nil {
+		return nil, fmt.Errorf("%w: client not connected to %s", core.ErrConfigServerOffline, c.addr)
+	}
 
-func (c *Client) requestSync(cmd pb.ConfigMsg_Cmd) (*core.Config, error) {
-	// Send request via Handler
-	data, err := c.Handler.HandleOutgoing(cmd, nil)
+	reqID := c.router.nextID()
+	respCh := c.router.register(reqID, cmd, conn)
+
+	data, err := c.Handler.HandleOutgoingWithRequestID(cmd, payload, version, reqID)
 	if err != nil {
+		c.router.remove(reqID)
 		return nil, err
 	}
 
-	c.mu.RLock()
-	sock := c.sock
-	c.mu.RUnlock()
-	watching := c.watching.Load()
-
-	if sock != nil {
-		c.syncMu.Lock()
-		defer c.syncMu.Unlock()
-
-		if watching {
-			// Watch() loop is active and is the sole reader on sock.
-			// Register a sync notification channel and wait with timeout.
-			syncDone := make(chan struct{}, 1)
-			c.Handler.SetOnSyncReceived(func() {
-				select {
-				case syncDone <- struct{}{}:
-				default:
-				}
-			})
-			defer c.Handler.SetOnSyncReceived(nil)
-
-			if err := sock.Send(data); err != nil {
-				return nil, err
-			}
-
-			select {
-			case <-syncDone:
-				return c.Handler.parentConfig, nil
-			case <-time.After(5 * time.Second):
-				return c.Handler.parentConfig, fmt.Errorf("timeout waiting for sync response from %s", c.addr)
-			case <-c.quit:
-				return nil, fmt.Errorf("client closed during sync")
-			}
-		} else {
-			// Boot-time initial sync (Watch has not started yet): loop until GET_SYNC/FULL_REFRESH reply is received,
-			// so interleaved BROADCAST_REGISTRY or BROADCAST_SYNC frames do not cause premature return.
-			syncReceived := false
-			c.Handler.SetOnSyncReceived(func() {
-				syncReceived = true
-			})
-			defer c.Handler.SetOnSyncReceived(nil)
-
-			if err := sock.Send(data); err != nil {
-				return nil, err
-			}
-
-			for !syncReceived {
-				respData, err := sock.Receive()
-				if err != nil {
-					return nil, err
-				}
-				if err := c.Handler.HandleIncoming(respData); err != nil {
-					return nil, err
-				}
-			}
-		}
-	} else {
-		return nil, fmt.Errorf("client not connected to %s", c.addr)
+	if err := conn.sock.Send(data); err != nil {
+		c.router.remove(reqID)
+		_ = conn.close()
+		return nil, err
 	}
 
+	select {
+	case res := <-respCh:
+		if res.Err != nil {
+			return res.Message, res.Err
+		}
+		return res.Message, nil
+	case <-ctx.Done():
+		c.router.remove(reqID)
+		return nil, ctx.Err()
+	case <-conn.done:
+		c.router.remove(reqID)
+		return nil, fmt.Errorf("connection to %s closed during request", c.addr)
+	case <-c.quit:
+		c.router.remove(reqID)
+		return nil, errors.New("client closed")
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+// GetConfigContext fetches a full configuration snapshot bounded by ctx.
+func (c *Client) GetConfigContext(ctx context.Context) (*core.Config, error) {
+	return c.requestSyncContext(ctx, pb.ConfigMsg_GET_SYNC)
+}
+
+// GetConfig fetches configuration from the server within DefaultRequestTimeout.
+func (c *Client) GetConfig() (*core.Config, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), c.effectiveTimeout())
+	defer cancel()
+	return c.GetConfigContext(ctx)
+}
+
+// FullRefreshContext explicitly requests the full configuration snapshot bounded by ctx.
+func (c *Client) FullRefreshContext(ctx context.Context) (*core.Config, error) {
+	return c.requestSyncContext(ctx, pb.ConfigMsg_FULL_REFRESH)
+}
+
+// FullRefresh explicitly requests the full configuration from the server within DefaultRequestTimeout.
+func (c *Client) FullRefresh() (*core.Config, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), c.effectiveTimeout())
+	defer cancel()
+	return c.FullRefreshContext(ctx)
+}
+
+func (c *Client) requestSyncContext(ctx context.Context, cmd pb.ConfigMsg_Cmd) (*core.Config, error) {
+	_, err := c.request(ctx, cmd, nil, 0)
+	if errors.Is(err, core.ErrStaleSnapshot) && ctx.Err() == nil {
+		_, err = c.request(ctx, cmd, nil, 0)
+	}
+	if err != nil {
+		return nil, err
+	}
 	return c.Handler.parentConfig, nil
 }
 
@@ -381,8 +522,22 @@ func (c *Client) UpdateConfigMap(m *map[string]map[string]string) error {
 }
 
 // UpdateConfigMapWithOCC sends updates to the server with an expected version for Optimistic Concurrency Control.
-// Returns ErrVersionConflict if the server version does not match expectedVersion.
 func (c *Client) UpdateConfigMapWithOCC(updates interface{}, expectedVersion uint64) error {
+	ctx, cancel := context.WithTimeout(context.Background(), c.effectiveTimeout())
+	defer cancel()
+	_, _, err := c.UpdateConfigMapWithOCCContext(ctx, updates, expectedVersion)
+	return err
+}
+
+// UpdateConfigMapWithOCCMeta sends OCC updates within DefaultRequestTimeout and returns committed version and epoch.
+func (c *Client) UpdateConfigMapWithOCCMeta(updates interface{}, expectedVersion uint64) (uint64, string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), c.effectiveTimeout())
+	defer cancel()
+	return c.UpdateConfigMapWithOCCContext(ctx, updates, expectedVersion)
+}
+
+// UpdateConfigMapWithOCCContext sends OCC updates bounded by ctx and returns the ACKed version and server epoch.
+func (c *Client) UpdateConfigMapWithOCCContext(ctx context.Context, updates interface{}, expectedVersion uint64) (uint64, string, error) {
 	var payloadMap map[string]map[string]string
 	var err error
 
@@ -396,16 +551,18 @@ func (c *Client) UpdateConfigMapWithOCC(updates interface{}, expectedVersion uin
 	default:
 		payloadMap, err = core.ParseSharePayload(updates)
 		if err != nil {
-			return fmt.Errorf("invalid OCC updates payload: %w", err)
+			return 0, "", fmt.Errorf("invalid OCC updates payload: %w", err)
 		}
 	}
 
-	data, err := c.Handler.HandleOutgoingWithVersion(pb.ConfigMsg_PUT_SYNC, payloadMap, expectedVersion)
+	resp, err := c.request(ctx, pb.ConfigMsg_PUT_SYNC, payloadMap, expectedVersion)
 	if err != nil {
-		return err
+		return 0, "", err
 	}
-
-	return c.sendWithUpdateAck(data)
+	if resp == nil {
+		return 0, "", nil
+	}
+	return resp.Version, resp.ServerEpoch, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -416,82 +573,38 @@ func (c *Client) DeleteKeys(deletions map[string][]string) error {
 }
 
 // DeleteKeysWithOCC sends a deletion request with expected version for OCC validation.
-// Returns ErrVersionConflict if the server version does not match expectedVersion.
 func (c *Client) DeleteKeysWithOCC(deletions map[string][]string, expectedVersion uint64) error {
+	ctx, cancel := context.WithTimeout(context.Background(), c.effectiveTimeout())
+	defer cancel()
+	_, _, err := c.DeleteKeysWithOCCContext(ctx, deletions, expectedVersion)
+	return err
+}
+
+// DeleteKeysWithOCCMeta sends OCC deletions within DefaultRequestTimeout and returns committed version and epoch.
+func (c *Client) DeleteKeysWithOCCMeta(deletions map[string][]string, expectedVersion uint64) (uint64, string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), c.effectiveTimeout())
+	defer cancel()
+	return c.DeleteKeysWithOCCContext(ctx, deletions, expectedVersion)
+}
+
+// DeleteKeysWithOCCContext sends OCC deletions bounded by ctx and returns the ACKed version and server epoch.
+func (c *Client) DeleteKeysWithOCCContext(ctx context.Context, deletions map[string][]string, expectedVersion uint64) (uint64, string, error) {
 	if len(deletions) == 0 {
-		return nil
+		return 0, "", nil
 	}
-	data, err := c.Handler.HandleOutgoingWithVersion(pb.ConfigMsg_DELETE_SYNC, deletions, expectedVersion)
+	resp, err := c.request(ctx, pb.ConfigMsg_DELETE_SYNC, deletions, expectedVersion)
 	if err != nil {
-		return err
+		return 0, "", err
 	}
-
-	return c.sendWithUpdateAck(data)
+	if resp == nil {
+		return 0, "", nil
+	}
+	return resp.Version, resp.ServerEpoch, nil
 }
 
-// sendWithUpdateAck transmits a payload and waits for the server ACK or ERROR response.
-func (c *Client) sendWithUpdateAck(data []byte) error {
-	c.mu.RLock()
-	sock := c.sock
-	c.mu.RUnlock()
-	watching := c.watching.Load()
+// -----------------------------------------------------------------------------
 
-	if sock == nil {
-		return fmt.Errorf("client not connected to %s", c.addr)
-	}
-
-	c.syncMu.Lock()
-	defer c.syncMu.Unlock()
-
-	if watching {
-		resChan := make(chan error, 1)
-		c.Handler.SetOnUpdateResult(func(ver uint64, err error) {
-			select {
-			case resChan <- err:
-			default:
-			}
-		})
-		defer c.Handler.SetOnUpdateResult(nil)
-
-		if err := sock.Send(data); err != nil {
-			return err
-		}
-
-		select {
-		case err := <-resChan:
-			return err
-		case <-time.After(5 * time.Second):
-			return fmt.Errorf("timeout waiting for server response from %s", c.addr)
-		case <-c.quit:
-			return fmt.Errorf("client closed during update")
-		}
-	} else {
-		resReceived := false
-		var resErr error
-		c.Handler.SetOnUpdateResult(func(ver uint64, err error) {
-			resReceived = true
-			resErr = err
-		})
-		defer c.Handler.SetOnUpdateResult(nil)
-
-		if err := sock.Send(data); err != nil {
-			return err
-		}
-
-		for !resReceived {
-			respData, err := sock.Receive()
-			if err != nil {
-				return err
-			}
-			_ = c.Handler.HandleIncoming(respData)
-		}
-		return resErr
-	}
-}
-
-// IsConnected returns true if the client is currently connected.
+// IsConnected returns true if the client currently has an active socket connection.
 func (c *Client) IsConnected() bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.sock != nil
+	return c.currentConn() != nil
 }

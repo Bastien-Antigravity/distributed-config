@@ -12,9 +12,7 @@ tags:
 # TODO: distributed-config
 
 ## 📌 Reminders: Pending Ecosystem Verification & Design Review
-- [ ] **Retain `CommonFilePath` temporarily in `CommonConfig` (`src/core/config.go`)**:
-  - *Context*: `config-server` currently references `s.AppConfig.Common.CommonFilePath` in `src/server/controller.go:135`.
-  - *Action*: Keep field in `CommonConfig` for ecosystem compatibility. Schedule deprecation and removal once `config-server` has been migrated to modern configuration resolution.
+- [x] **Remove obsolete `CommonFilePath` and `Reset` from `CommonConfig` (`src/core/config.go`, `src/core/defaults.go`, `config-server/src/core/controller.go`)**: Retired unused legacy fields and added ecosystem-level parameters (`BrainID`, `RequestTimeoutMS`, `TLSMode`, `LogLevel`, `WiretapEnabled`, `SubjectPrefix`).
 - [ ] **Re-introduce Empty Skeleton Generation in a Clean Manner**:
   - *Context*: Auto-creating skeleton YAML files during runtime configuration loading was removed to enforce fail-fast discovery. However, skeleton templates are useful for developer onboarding and project initialization.
   - *Action*: Re-introduce empty skeleton generation via an explicit CLI command (e.g., `config-tool init` or `config-cli init --profile <name>`) or an opt-in bootstrap utility rather than implicit runtime file creation on missing configuration.

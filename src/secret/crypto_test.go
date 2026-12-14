@@ -435,3 +435,93 @@ func TestScopedServicePrivateKeyIsolation(t *testing.T) {
 		t.Fatalf("expected legacy fallback for unscoped-service, got %q (err=%v)", gotLegacy, err)
 	}
 }
+
+// -----------------------------------------------------------------------------
+
+func TestScopedPrivateKey_PathConfinementAndAliases(t *testing.T) {
+	ResetKeyCache()
+	defer ResetKeyCache()
+
+	outerDir := t.TempDir()
+	keysDir := filepath.Join(outerDir, "keys")
+	if err := os.MkdirAll(keysDir, 0o700); err != nil {
+		t.Fatalf("mkdir keysDir: %v", err)
+	}
+
+	outerPub, outerPriv, err := GenerateEphemeralKeyPairPEM(2048)
+	if err != nil {
+		t.Fatalf("GenerateEphemeralKeyPairPEM(outer) failed: %v", err)
+	}
+	wdPub, wdPriv, err := GenerateEphemeralKeyPairPEM(2048)
+	if err != nil {
+		t.Fatalf("GenerateEphemeralKeyPairPEM(watchdog) failed: %v", err)
+	}
+
+	// Place a sensitive private key outside keysDir and a valid watchdog-agent key inside keysDir.
+	outsideKeyPath := filepath.Join(outerDir, "private.pem")
+	if err := os.WriteFile(outsideKeyPath, []byte(outerPriv), 0o600); err != nil {
+		t.Fatalf("write outside private.pem: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(keysDir, "watchdog-agent.pem"), []byte(wdPriv), 0o600); err != nil {
+		t.Fatalf("write watchdog-agent.pem: %v", err)
+	}
+
+	// Symlink inside keysDir pointing outside keysDir.
+	if err := os.Symlink(outsideKeyPath, filepath.Join(keysDir, "escaped-link.pem")); err != nil {
+		t.Fatalf("create escape symlink: %v", err)
+	}
+	// Directory masquerading as a key file.
+	if err := os.Mkdir(filepath.Join(keysDir, "dir-service.pem"), 0o700); err != nil {
+		t.Fatalf("mkdir dir-service.pem: %v", err)
+	}
+	// Oversized file (> 1 MiB).
+	oversized := make([]byte, (1<<20)+128)
+	if err := os.WriteFile(filepath.Join(keysDir, "huge-service.pem"), oversized, 0o600); err != nil {
+		t.Fatalf("write huge-service.pem: %v", err)
+	}
+
+	outerCipher, err := EncryptVolatile("outer-secret", outerPub)
+	if err != nil {
+		t.Fatalf("EncryptVolatile(outer): %v", err)
+	}
+	wdCipher, err := EncryptVolatile("watchdog-secret", wdPub)
+	if err != nil {
+		t.Fatalf("EncryptVolatile(watchdog): %v", err)
+	}
+
+	prevDefault := defaultSystemPrivateKeyPath
+	defaultSystemPrivateKeyPath = outsideKeyPath
+	defer func() { defaultSystemPrivateKeyPath = prevDefault }()
+
+	t.Setenv("BASTIEN_PRIVATE_KEY", "")
+	t.Setenv("BASTIEN_PRIVATE_KEY_PATH", "")
+	t.Setenv("BASTIEN_KEYS_DIR", keysDir)
+
+	// 1. Traversal / absolute / slash identities MUST fail fast and NEVER fall back to outsideKeyPath.
+	for _, badIdentity := range []string{"../private", "/etc/passwd", "svc/../../private", `svc\..\private`, "bad..name"} {
+		if _, err := DecryptForService(outerCipher, badIdentity); err == nil {
+			t.Fatalf("expected invalid service identity %q to fail fast without legacy fallback", badIdentity)
+		}
+	}
+
+	// 2. Symlink pointing outside keysDir MUST be rejected by os.OpenRoot.
+	if _, err := DecryptForService(outerCipher, "escaped-link"); err == nil {
+		t.Fatal("expected symlink escaping keysDir to be rejected")
+	}
+
+	// 3. Directory named <service>.pem MUST be rejected.
+	if _, err := DecryptForService(outerCipher, "dir-service"); err == nil {
+		t.Fatal("expected directory key path to be rejected")
+	}
+
+	// 4. Oversized (>1 MiB) key file MUST be rejected.
+	if _, err := DecryptForService(outerCipher, "huge-service"); err == nil {
+		t.Fatal("expected oversized key file to be rejected")
+	}
+
+	// 5. Explicit trusted alias: log-shipper resolves watchdog-agent.pem safely.
+	got, err := DecryptForService(wdCipher, "log-shipper")
+	if err != nil || got != "watchdog-secret" {
+		t.Fatalf("expected trusted alias log-shipper -> watchdog-agent.pem to decrypt, got %q (err=%v)", got, err)
+	}
+}

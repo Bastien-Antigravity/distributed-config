@@ -38,11 +38,17 @@ type ConfigStrategy interface {
 	// SetWithOCC pushes updates with optimistic concurrency control.
 	SetWithOCC(cfg *core.Config, updates map[string]map[string]string, expectedVersion uint64) error
 
+	// SetWithOutcome pushes updates with OCC and returns an explicit WriteOutcome.
+	SetWithOutcome(cfg *core.Config, updates map[string]map[string]string, expectedVersion uint64) (core.WriteOutcome, error)
+
 	// DeleteKeys removes specified section keys from live configuration and syncs according to strategy.
 	DeleteKeys(cfg *core.Config, deletions map[string][]string) error
 
 	// DeleteKeysWithOCC removes specified section keys with optimistic concurrency control.
 	DeleteKeysWithOCC(cfg *core.Config, deletions map[string][]string, expectedVersion uint64) error
+
+	// DeleteKeysWithOutcome removes specified section keys with OCC and returns an explicit WriteOutcome.
+	DeleteKeysWithOutcome(cfg *core.Config, deletions map[string][]string, expectedVersion uint64) (core.WriteOutcome, error)
 
 	// GetHandler returns the network handler if the strategy supports it.
 	GetHandler() *network.ConfigProtoHandler

@@ -41,14 +41,13 @@ func Decrypt(ciphertext string) (string, error) {
 func DecryptForHandle(handle uintptr, ciphertext string) (string, error) {
 	svcName := ""
 	if handle != 0 {
-		FacadeMu.RLock()
-		if session, ok := FacadeStore[handle]; ok && session.Config != nil {
+		if session, err := AcquireSession(handle); err == nil {
 			svcName = strings.TrimSpace(session.Config.Common.Name)
 			if svcName == "" {
 				svcName = strings.TrimSpace(session.Config.Get("common", "name"))
 			}
+			ReleaseSession(session)
 		}
-		FacadeMu.RUnlock()
 	}
 	return distributed_config.DecryptForService(sanitizeString(ciphertext), svcName)
 }

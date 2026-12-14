@@ -57,7 +57,9 @@ func (s *StandaloneStrategy) Load(cfg *core.Config) error {
 
 	// 3. Env Load (Overrides NAME/RESET if provided dynamically)
 	loader.LoadCommonFromEnv(cfg)
-	return nil
+
+	// 4. Validate unique IP:Port endpoints on the cold path
+	return cfg.ValidateUniquePorts()
 }
 
 // -----------------------------------------------------------------------------
@@ -70,39 +72,51 @@ func (s *StandaloneStrategy) Sync(cfg *core.Config) error {
 // -----------------------------------------------------------------------------
 
 func (s *StandaloneStrategy) Set(cfg *core.Config, updates map[string]map[string]string) error {
-	cfg.Set(updates)
-	cfg.SetVersion(cfg.GetVersion() + 1)
-	return nil
+	_, err := s.SetWithOutcome(cfg, updates, 0)
+	return err
 }
 
 // -----------------------------------------------------------------------------
 
 func (s *StandaloneStrategy) SetWithOCC(cfg *core.Config, updates map[string]map[string]string, expectedVersion uint64) error {
+	_, err := s.SetWithOutcome(cfg, updates, expectedVersion)
+	return err
+}
+
+// -----------------------------------------------------------------------------
+
+func (s *StandaloneStrategy) SetWithOutcome(cfg *core.Config, updates map[string]map[string]string, expectedVersion uint64) (core.WriteOutcome, error) {
 	if expectedVersion > 0 && expectedVersion != cfg.GetVersion() {
-		return network.ErrVersionConflict
+		return core.WriteRejected, network.ErrVersionConflict
 	}
 	cfg.Set(updates)
 	cfg.SetVersion(cfg.GetVersion() + 1)
-	return nil
+	return core.WriteLocalOnly, nil
 }
 
 // -----------------------------------------------------------------------------
 
 func (s *StandaloneStrategy) DeleteKeys(cfg *core.Config, deletions map[string][]string) error {
-	cfg.Delete(deletions)
-	cfg.SetVersion(cfg.GetVersion() + 1)
-	return nil
+	_, err := s.DeleteKeysWithOutcome(cfg, deletions, 0)
+	return err
 }
 
 // -----------------------------------------------------------------------------
 
 func (s *StandaloneStrategy) DeleteKeysWithOCC(cfg *core.Config, deletions map[string][]string, expectedVersion uint64) error {
+	_, err := s.DeleteKeysWithOutcome(cfg, deletions, expectedVersion)
+	return err
+}
+
+// -----------------------------------------------------------------------------
+
+func (s *StandaloneStrategy) DeleteKeysWithOutcome(cfg *core.Config, deletions map[string][]string, expectedVersion uint64) (core.WriteOutcome, error) {
 	if expectedVersion > 0 && expectedVersion != cfg.GetVersion() {
-		return network.ErrVersionConflict
+		return core.WriteRejected, network.ErrVersionConflict
 	}
 	cfg.Delete(deletions)
 	cfg.SetVersion(cfg.GetVersion() + 1)
-	return nil
+	return core.WriteLocalOnly, nil
 }
 
 // -----------------------------------------------------------------------------

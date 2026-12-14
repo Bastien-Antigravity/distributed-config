@@ -23,7 +23,9 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -36,6 +38,10 @@ import (
 
 // ENC_REGEX matches ENC(base64_blob)
 var ENC_REGEX = regexp.MustCompile(`ENC\(([^)]+)\)`)
+
+var validServiceNameRegex = regexp.MustCompile(`^[a-z0-9]+(?:[-_][a-z0-9]+)*$`)
+
+const maxScopedKeySize int64 = 1 << 20 // 1 MiB safety limit for PEM key files
 
 var defaultSystemPrivateKeyPath = "/etc/bastien/private.pem"
 var defaultKeysDir = "/etc/bastien/keys"
@@ -115,74 +121,110 @@ func parsePrivateKeyPEM(data []byte) (*rsa.PrivateKey, error) {
 
 // -----------------------------------------------------------------------------
 
-func resolveScopedPrivateKeyPath(serviceName string) string {
-	norm := strings.ToLower(strings.TrimSpace(serviceName))
-	if norm == "" {
-		return ""
+// NormalizeServiceName validates and normalizes a service identity slug for root-confined key lookup.
+func NormalizeServiceName(name string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(name))
+	if !validServiceNameRegex.MatchString(norm) {
+		return "", fmt.Errorf("invalid service identity: %q", name)
 	}
-
-	keysDir := strings.TrimSpace(os.Getenv("BASTIEN_KEYS_DIR"))
-	if keysDir == "" {
-		keysDir = defaultKeysDir
-	}
-
-	hyphenSlug := strings.ReplaceAll(norm, "_", "-")
-	underSlug := strings.ReplaceAll(norm, "-", "_")
-	candidates := []string{hyphenSlug}
-	if underSlug != hyphenSlug {
-		candidates = append(candidates, underSlug)
-	}
-	if hyphenSlug == "log-shipper" {
-		candidates = append(candidates, "watchdog-agent", "watchdog_agent")
-	}
-
-	for _, cand := range candidates {
-		candPath := filepath.Join(keysDir, cand+".pem")
-		if info, err := os.Stat(candPath); err == nil && !info.IsDir() {
-			return candPath
-		}
-	}
-	return ""
+	return norm, nil
 }
 
 // -----------------------------------------------------------------------------
 
-func loadCachedScopedKey(keyPath string) (*rsa.PrivateKey, error) {
-	info, err := os.Stat(keyPath)
-	if err != nil {
-		return nil, fmt.Errorf("scoped private key not readable at %s: %w", keyPath, err)
+func scopedKeyCandidates(normName string) []string {
+	hyphenSlug := strings.ReplaceAll(normName, "_", "-")
+	underSlug := strings.ReplaceAll(normName, "-", "_")
+	candidates := []string{hyphenSlug + ".pem"}
+	if underSlug != hyphenSlug {
+		candidates = append(candidates, underSlug+".pem")
 	}
-
-	keyCacheMu.RLock()
-	if entry, ok := scopedKeyCache[keyPath]; ok && entry.key != nil && entry.modTime.Equal(info.ModTime()) && entry.size == info.Size() {
-		k := entry.key
-		keyCacheMu.RUnlock()
-		return k, nil
+	// Explicit trusted alias for legacy log-shipper identity sharing watchdog-agent key.
+	if hyphenSlug == "log-shipper" {
+		candidates = append(candidates, "watchdog-agent.pem", "watchdog_agent.pem")
 	}
-	keyCacheMu.RUnlock()
+	return candidates
+}
 
-	data, err := os.ReadFile(keyPath)
-	if err != nil {
-		return nil, fmt.Errorf("scoped private key not readable at %s: %w", keyPath, err)
-	}
+// -----------------------------------------------------------------------------
 
-	rsaKey, err := parsePrivateKeyPEM(data)
+func loadScopedKeyFromDir(keysDir, serviceName string) (*rsa.PrivateKey, error) {
+	norm, err := NormalizeServiceName(serviceName)
 	if err != nil {
 		return nil, err
 	}
 
-	keyCacheMu.Lock()
-	if scopedKeyCache == nil {
-		scopedKeyCache = make(map[string]cachedScopedKey)
+	root, err := os.OpenRoot(keysDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, os.ErrNotExist
+		}
+		return nil, fmt.Errorf("open scoped key directory %s: %w", keysDir, err)
 	}
-	scopedKeyCache[keyPath] = cachedScopedKey{
-		key:     rsaKey,
-		modTime: info.ModTime(),
-		size:    info.Size(),
-	}
-	keyCacheMu.Unlock()
+	defer root.Close()
 
-	return rsaKey, nil
+	for _, candidate := range scopedKeyCandidates(norm) {
+		file, openErr := root.Open(candidate)
+		if errors.Is(openErr, os.ErrNotExist) {
+			continue
+		}
+		if openErr != nil {
+			return nil, fmt.Errorf("scoped private key %s rejected: %w", candidate, openErr)
+		}
+
+		info, statErr := file.Stat()
+		if statErr != nil {
+			_ = file.Close()
+			return nil, fmt.Errorf("stat scoped private key %s: %w", candidate, statErr)
+		}
+		if !info.Mode().IsRegular() {
+			_ = file.Close()
+			return nil, fmt.Errorf("scoped private key %s must be a regular file", candidate)
+		}
+		if info.Size() > maxScopedKeySize {
+			_ = file.Close()
+			return nil, fmt.Errorf("scoped private key %s exceeds size limit (%d bytes)", candidate, maxScopedKeySize)
+		}
+
+		cacheKey := filepath.Join(keysDir, candidate)
+		keyCacheMu.RLock()
+		if entry, ok := scopedKeyCache[cacheKey]; ok && entry.key != nil && entry.modTime.Equal(info.ModTime()) && entry.size == info.Size() {
+			k := entry.key
+			keyCacheMu.RUnlock()
+			_ = file.Close()
+			return k, nil
+		}
+		keyCacheMu.RUnlock()
+
+		data, readErr := io.ReadAll(io.LimitReader(file, maxScopedKeySize+1))
+		_ = file.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("read scoped private key %s: %w", candidate, readErr)
+		}
+		if int64(len(data)) > maxScopedKeySize {
+			return nil, fmt.Errorf("scoped private key %s exceeds size limit (%d bytes)", candidate, maxScopedKeySize)
+		}
+
+		rsaKey, parseErr := parsePrivateKeyPEM(data)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+
+		keyCacheMu.Lock()
+		if scopedKeyCache == nil {
+			scopedKeyCache = make(map[string]cachedScopedKey)
+		}
+		scopedKeyCache[cacheKey] = cachedScopedKey{
+			key:     rsaKey,
+			modTime: info.ModTime(),
+			size:    info.Size(),
+		}
+		keyCacheMu.Unlock()
+
+		return rsaKey, nil
+	}
+
+	return nil, os.ErrNotExist
 }
 
 // -----------------------------------------------------------------------------
@@ -227,8 +269,16 @@ func getPrivateKeyForService(serviceName string) (*rsa.PrivateKey, error) {
 			effectiveService = GetDefaultServiceName()
 		}
 		if effectiveService != "" {
-			if scopedPath := resolveScopedPrivateKeyPath(effectiveService); scopedPath != "" {
-				return loadCachedScopedKey(scopedPath)
+			keysDir := strings.TrimSpace(os.Getenv("BASTIEN_KEYS_DIR"))
+			if keysDir == "" {
+				keysDir = defaultKeysDir
+			}
+			rsaKey, scopedErr := loadScopedKeyFromDir(keysDir, effectiveService)
+			if scopedErr == nil {
+				return rsaKey, nil
+			}
+			if !errors.Is(scopedErr, os.ErrNotExist) {
+				return nil, scopedErr
 			}
 		}
 

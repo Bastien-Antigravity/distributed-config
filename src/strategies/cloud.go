@@ -2,17 +2,22 @@ package strategies
 
 // =============================================================================
 // ESSENTIAL PROCESS:
-// Unified cloud configuration strategy implementation for Staging and Production,
-// connecting over safe-socket to config-server for dynamic LiveConfig sync.
+// Unified cloud configuration strategy implementation for Staging, Test, and Production,
+// connecting over safe-socket to config-server for dynamic LiveConfig synchronization.
+// Boundary Failure Policy: Cold-path Load fails fast on missing mandatory services or
+// invalid IPs while permitting intentional offline cloud boot with background Watch()
+// self-healing. Distributed writes reject offline mutations with ErrConfigServerOffline
+// without silent local mutation.
 //
 // DATA FLOW:
 // 1. Input: Config server network streams, local YAML files, and environment overrides.
-// 2. Logic: Merges remote and local configurations; enforces production integrity rules.
-// 3. Output: Populated *core.Config with active safe-socket synchronization loops.
+// 2. Logic: Publishes immutable capability snapshots, validates production IPs, and
+//    coordinates versioned server mutations.
+// 3. Output: Populated *core.Config with active single-reader synchronization supervisor.
 //
 // KEY PARAMETERS:
-// - Profile: "production" (full sync) or "staging" (read-only mode).
-// - ReadOnly: Flag disabling writeback/sync mutations in staging environments.
+// - Profile: "production", "staging", or "test".
+// - ReadOnly: Flag disabling distributed server writes in staging environments.
 // =============================================================================
 
 import (
@@ -28,22 +33,7 @@ import (
 
 // -----------------------------------------------------------------------------
 
-// CloudStrategy: Unified strategy for Staging and Production.
-// Connects to Config Server for remote configuration.
-//
-// 1. Common Config:
-//   - Source: Environment -> Server -> File.
-//   - Logic: Local File is the authoritative source (overrides Server).
-//
-// 2. Live Config:
-//   - Behavior: Fetched from Server (GET).
-//
-// 3. Persistence / Sync:
-//   - On Missing File: Optional. Proceeds with Environment/Server data.
-//   - Production: Sync is ACTIVE (PUT to server). Integrity checks enabled.
-//   - Staging: Sync is DISABLED (Read-Only). Integrity checks skipped.
-// -----------------------------------------------------------------------------
-
+// CloudStrategy: Unified strategy for Staging, Test, and Production.
 type CloudStrategy struct {
 	Client      *network.Client
 	Profile     string // "production", "staging", or "test"
@@ -57,53 +47,57 @@ func (s *CloudStrategy) Name() string { return s.Profile }
 
 // -----------------------------------------------------------------------------
 
-func deepCopyInterfaceMap(src map[string]interface{}) map[string]interface{} {
-	if src == nil {
-		return nil
-	}
-	dst := make(map[string]interface{}, len(src))
-	for k, v := range src {
-		switch typed := v.(type) {
-		case map[string]interface{}:
-			dst[k] = deepCopyInterfaceMap(typed)
-		case map[string]string:
-			inner := make(map[string]string, len(typed))
-			for sk, sv := range typed {
-				inner[sk] = sv
-			}
-			dst[k] = inner
-		default:
-			dst[k] = v
-		}
-	}
-	return dst
-}
-
-// -----------------------------------------------------------------------------
-
 func (s *CloudStrategy) Load(cfg *core.Config) error {
 	cfg.Logger.Info("Strategy: Cloud (%s)", s.Profile)
 
-	// 1. Initial File Load (Reads YAML from disk once; fails fast when RequireFile is true)
+	// 1. Initial File Load (Reads YAML from disk once without extra stat; fails fast when RequireFile is true)
 	fullPath := loader.ResolveConfigPath(s.Profile)
+	var fileExists bool
 	if s.RequireFile {
 		if err := loader.LoadConfigFromFile(cfg, fullPath); err != nil {
 			return err
 		}
+		fileExists = true
 	} else {
-		if err := loader.LoadConfigFromFileSafe(cfg, fullPath); err != nil {
+		loaded, err := loader.LoadConfigFromFileOptional(cfg, fullPath)
+		if err != nil {
 			return err
 		}
+		fileExists = loaded
 	}
 
-	_, statErr := os.Stat(fullPath)
-	fileExists := statErr == nil
 	fileName := cfg.Common.Name
 	filePublicIP := cfg.Common.PublicIP
-	fileCaps := deepCopyInterfaceMap(cfg.Capabilities)
+	fileCaps := cfg.CapabilitiesSnapshot()
 
 	// 2. Env Load (Overrides IP or NAME if provided dynamically)
 	loader.LoadCommonFromEnv(cfg)
+	seedCaps := cfg.CapabilitiesSnapshot()
+
+	// Finalize Common metadata once on the cold path so background sync callbacks never race on cfg.Common.
+	if fileExists {
+		if fileName != "" && os.Getenv("NAME") == "" {
+			cfg.Common.Name = fileName
+		}
+		if filePublicIP != "" {
+			cfg.Common.PublicIP = filePublicIP
+		}
+
+		// Pre-network cold-path fail-fast validation (FEAT-009): never open a socket or push
+		// invalid profile IPs or colliding IP:Port endpoints to config-server.
+		if s.Profile == "production" {
+			if err := loader.CheckProductionIPs(cfg); err != nil {
+				return err
+			}
+		} else if s.Profile == "test" && os.Getenv("CHECK_TEST_IPS") == "true" {
+			if err := loader.CheckTestIPs(cfg); err != nil {
+				return err
+			}
+		}
+		if err := cfg.ValidateUniquePorts(); err != nil {
+			return fmt.Errorf("cloud strategy (%s): validation failed: %w", s.Profile, err)
+		}
+	}
 
 	// 3. Server Load (with background self-healing when config-server is temporarily offline)
 	if s.Client != nil {
@@ -112,7 +106,7 @@ func (s *CloudStrategy) Load(cfg *core.Config) error {
 	}
 	isExplicitConfigPath := strings.TrimSpace(os.Getenv("CONFIG_PATH")) != ""
 	isSeedYAML := !isExplicitConfigPath && filepath.Base(fullPath) == "standalone.yaml"
-	applyLocalFileOverrides := func(serverHydrated bool) {
+	applyLocalCapabilityOverrides := func(serverHydrated bool) {
 		if !fileExists {
 			return
 		}
@@ -120,13 +114,7 @@ func (s *CloudStrategy) Load(cfg *core.Config) error {
 			return
 		}
 		if len(fileCaps) > 0 {
-			cfg.Capabilities = core.DeepMerge(cfg.Capabilities, fileCaps)
-		}
-		if fileName != "" && os.Getenv("NAME") == "" {
-			cfg.Common.Name = fileName
-		}
-		if filePublicIP != "" {
-			cfg.Common.PublicIP = filePublicIP
+			cfg.MergeCapabilities(fileCaps)
 		}
 	}
 
@@ -138,8 +126,8 @@ func (s *CloudStrategy) Load(cfg *core.Config) error {
 		if err == nil {
 			s.Client = client
 			s.Client.Handler.SetOnSyncApplied(func() {
-				hydrateCapabilitiesFromLiveConfig(cfg)
-				applyLocalFileOverrides(true)
+				hydrateCapabilitiesFromLiveConfig(cfg, seedCaps)
+				applyLocalCapabilityOverrides(true)
 				syncCapabilitiesToLiveConfig(cfg)
 			})
 			if _, syncErr := client.GetConfig(); syncErr == nil {
@@ -152,8 +140,8 @@ func (s *CloudStrategy) Load(cfg *core.Config) error {
 			cfg.Logger.Warning("Cloud (%s): Could not connect to Config Server at %s (%v); scheduling background Watch() recovery", s.Profile, addr, err)
 			s.Client = network.NewDisconnectedClient(addr, cfg)
 			s.Client.Handler.SetOnSyncApplied(func() {
-				hydrateCapabilitiesFromLiveConfig(cfg)
-				applyLocalFileOverrides(true)
+				hydrateCapabilitiesFromLiveConfig(cfg, seedCaps)
+				applyLocalCapabilityOverrides(true)
 				syncCapabilitiesToLiveConfig(cfg)
 			})
 		} else {
@@ -164,9 +152,7 @@ func (s *CloudStrategy) Load(cfg *core.Config) error {
 	}
 
 	// 4. In-Memory File Override (File Wins when an explicit profile YAML exists)
-	// When ResolveConfigPath fell back to standalone.yaml solely as bootstrap seed and
-	// config-server hydrated LiveConfig, preserve server-hydrated capabilities as authoritative.
-	applyLocalFileOverrides(serverHydrated)
+	applyLocalCapabilityOverrides(serverHydrated)
 	syncCapabilitiesToLiveConfig(cfg)
 
 	// 5. Integrity Check (Profile-specific)
@@ -188,7 +174,7 @@ func (s *CloudStrategy) Load(cfg *core.Config) error {
 		}
 	}
 
-	// 6. Mandatory Service Validation
+	// 6. Mandatory Service & Unique Endpoint Validation (Post-Hydration Gate before Watch/Sync)
 	if err := cfg.ValidateMandatoryServices(); err != nil {
 		if s.Client != nil {
 			_ = s.Client.Close()
@@ -196,8 +182,15 @@ func (s *CloudStrategy) Load(cfg *core.Config) error {
 		}
 		return fmt.Errorf("cloud strategy (%s): validation failed: %w", s.Profile, err)
 	}
+	if err := cfg.ValidateUniquePorts(); err != nil {
+		if s.Client != nil {
+			_ = s.Client.Close()
+			s.Client = nil
+		}
+		return fmt.Errorf("cloud strategy (%s): validation failed: %w", s.Profile, err)
+	}
 
-	// 7. Start background hot-reload / self-healing listener after all cold-path checks pass
+	// 7. Start background hot-reload / self-healing supervisor after all cold-path checks pass
 	if s.Client != nil {
 		s.Client.Watch()
 	}
@@ -228,88 +221,80 @@ func (s *CloudStrategy) Set(cfg *core.Config, updates map[string]map[string]stri
 		cfg.Set(updates)
 		return nil
 	}
-
-	if s.Client == nil || !s.Client.IsConnected() {
-		// Offline fallback when config-server is not currently reachable
-		cfg.Set(updates)
-		return nil
-	}
-
-	// 1. Push delta to server and wait for ACK confirmation
-	cfg.Logger.Info("Cloud (%s): Pushing authoritative update request to Server...", s.Profile)
-	if err := s.Client.UpdateConfigMapWithOCC(updates, 0); err != nil {
-		return fmt.Errorf("cloud strategy (%s): server rejected update: %w", s.Profile, err)
-	}
-
-	// 2. Success! Now apply delta locally
-	cfg.Set(updates)
-	return nil
+	_, err := s.SetWithOutcome(cfg, updates, 0)
+	return err
 }
 
 // -----------------------------------------------------------------------------
 
 // SetWithOCC pushes updates with an expected version to validate OCC.
 func (s *CloudStrategy) SetWithOCC(cfg *core.Config, updates map[string]map[string]string, expectedVersion uint64) error {
+	_, err := s.SetWithOutcome(cfg, updates, expectedVersion)
+	return err
+}
+
+// -----------------------------------------------------------------------------
+
+// SetWithOutcome pushes updates to config-server and returns an explicit WriteOutcome.
+// Rejects offline mutations with ErrConfigServerOffline without mutating local runtime state.
+// Note: WriteCommitted confirms server in-memory acceptance (ACK); disk persistence is asynchronous.
+func (s *CloudStrategy) SetWithOutcome(cfg *core.Config, updates map[string]map[string]string, expectedVersion uint64) (core.WriteOutcome, error) {
 	if s.ReadOnly {
-		return fmt.Errorf("cloud strategy (%s): cannot update in read-only mode", s.Profile)
+		return core.WriteRejected, fmt.Errorf("cloud strategy (%s): cannot update in read-only mode", s.Profile)
 	}
 
 	if s.Client == nil || !s.Client.IsConnected() {
-		cfg.Set(updates)
-		return nil
+		return core.WriteRejected, fmt.Errorf("cloud strategy (%s): %w", s.Profile, core.ErrConfigServerOffline)
 	}
 
-	cfg.Logger.Info("Cloud (%s): Pushing OCC update request (expected version: %d)...", s.Profile, expectedVersion)
-	if err := s.Client.UpdateConfigMapWithOCC(updates, expectedVersion); err != nil {
-		return err
+	cfg.Logger.Info("Cloud (%s): Pushing authoritative update request (expected version: %d)...", s.Profile, expectedVersion)
+	ackVer, epoch, err := s.Client.UpdateConfigMapWithOCCMeta(updates, expectedVersion)
+	if err != nil {
+		return core.WriteRejected, fmt.Errorf("cloud strategy (%s): server rejected update: %w", s.Profile, err)
 	}
 
-	cfg.Set(updates)
-	return nil
+	// Apply locally only if the FIFO broadcast stream has not already advanced to >= ackVer.
+	cfg.ApplyCommittedMutation(updates, epoch, ackVer)
+	return core.WriteCommitted, nil
 }
 
 // -----------------------------------------------------------------------------
 
 // DeleteKeys sends key deletion request to the server and waits for ACK before deleting locally.
 func (s *CloudStrategy) DeleteKeys(cfg *core.Config, deletions map[string][]string) error {
-	if s.ReadOnly {
-		return fmt.Errorf("cloud strategy (%s): cannot delete in read-only mode", s.Profile)
-	}
-
-	if s.Client == nil || !s.Client.IsConnected() {
-		cfg.Delete(deletions)
-		return nil
-	}
-
-	cfg.Logger.Info("Cloud (%s): Pushing key deletions to Server...", s.Profile)
-	if err := s.Client.DeleteKeysWithOCC(deletions, 0); err != nil {
-		return err
-	}
-
-	cfg.Delete(deletions)
-	return nil
+	_, err := s.DeleteKeysWithOutcome(cfg, deletions, 0)
+	return err
 }
 
 // -----------------------------------------------------------------------------
 
 // DeleteKeysWithOCC sends key deletion request to the server with OCC validation.
 func (s *CloudStrategy) DeleteKeysWithOCC(cfg *core.Config, deletions map[string][]string, expectedVersion uint64) error {
+	_, err := s.DeleteKeysWithOutcome(cfg, deletions, expectedVersion)
+	return err
+}
+
+// -----------------------------------------------------------------------------
+
+// DeleteKeysWithOutcome sends OCC key deletions and returns an explicit WriteOutcome.
+// Rejects offline deletions with ErrConfigServerOffline without mutating local runtime state.
+func (s *CloudStrategy) DeleteKeysWithOutcome(cfg *core.Config, deletions map[string][]string, expectedVersion uint64) (core.WriteOutcome, error) {
 	if s.ReadOnly {
-		return fmt.Errorf("cloud strategy (%s): cannot delete in read-only mode", s.Profile)
+		return core.WriteRejected, fmt.Errorf("cloud strategy (%s): cannot delete in read-only mode", s.Profile)
 	}
 
 	if s.Client == nil || !s.Client.IsConnected() {
-		cfg.Delete(deletions)
-		return nil
+		return core.WriteRejected, fmt.Errorf("cloud strategy (%s): %w", s.Profile, core.ErrConfigServerOffline)
 	}
 
 	cfg.Logger.Info("Cloud (%s): Pushing OCC key deletions to Server (expected version: %d)...", s.Profile, expectedVersion)
-	if err := s.Client.DeleteKeysWithOCC(deletions, expectedVersion); err != nil {
-		return err
+	ackVer, epoch, err := s.Client.DeleteKeysWithOCCMeta(deletions, expectedVersion)
+	if err != nil {
+		return core.WriteRejected, err
 	}
 
-	cfg.Delete(deletions)
-	return nil
+	cfg.ApplyCommittedDeletion(deletions, epoch, ackVer)
+	return core.WriteCommitted, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -332,34 +317,29 @@ func (s *CloudStrategy) Close() error {
 
 // -----------------------------------------------------------------------------
 
-// isWildcardBindIP reports whether a capability key is a bind address field ("ip", "grpc_ip",
-// or "rest_ip") whose value is a local wildcard bind address ("0.0.0.0" or "::") that must not
-// overwrite peer-routable DNS addresses in config-server's shared LiveConfig store.
-func isWildcardBindIP(key, val string) bool {
-	if key != "ip" && key != "grpc_ip" && key != "rest_ip" {
-		return false
-	}
-	trimmed := strings.TrimSpace(val)
-	return trimmed == "0.0.0.0" || trimmed == "::"
+// isWildcardBindKey reports whether key is an endpoint host field holding a wildcard bind IP.
+func isWildcardBindKey(key, val string) bool {
+	return (key == "ip" || key == "grpc_ip" || key == "rest_ip") && core.IsWildcardBindIP(val)
 }
 
 // -----------------------------------------------------------------------------
 
-// syncCapabilitiesToLiveConfig extracts scalar string/number/bool fields from cfg.Capabilities
-// into a map[string]map[string]string delta and merges them into cfg.LiveConfig via cfg.Set.
+// syncCapabilitiesToLiveConfig extracts scalar string/number/bool fields from the immutable
+// capabilities snapshot into a map[string]map[string]string delta and merges them into LiveConfig.
 func syncCapabilitiesToLiveConfig(cfg *core.Config) {
-	if len(cfg.Capabilities) == 0 {
+	caps := cfg.CapabilitiesSnapshot()
+	if len(caps) == 0 {
 		return
 	}
-	capUpdates := make(map[string]map[string]string, len(cfg.Capabilities))
-	for capName, capVal := range cfg.Capabilities {
+	capUpdates := make(map[string]map[string]string, len(caps))
+	for capName, capVal := range caps {
 		sec := make(map[string]string)
 		switch capMap := capVal.(type) {
 		case map[string]interface{}:
 			for k, v := range capMap {
 				switch typed := v.(type) {
 				case string:
-					if typed != "" && !isWildcardBindIP(k, typed) {
+					if typed != "" && !isWildcardBindKey(k, typed) {
 						sec[k] = typed
 					}
 				case bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
@@ -368,7 +348,7 @@ func syncCapabilitiesToLiveConfig(cfg *core.Config) {
 			}
 		case map[string]string:
 			for k, v := range capMap {
-				if v != "" && !isWildcardBindIP(k, v) {
+				if v != "" && !isWildcardBindKey(k, v) {
 					sec[k] = v
 				}
 			}
@@ -384,24 +364,24 @@ func syncCapabilitiesToLiveConfig(cfg *core.Config) {
 
 // -----------------------------------------------------------------------------
 
-// hydrateCapabilitiesFromLiveConfig copies server-provided capability sections
-// from LiveConfig into cfg.Capabilities before the local YAML override pass.
-func hydrateCapabilitiesFromLiveConfig(cfg *core.Config) {
+// hydrateCapabilitiesFromLiveConfig builds a fresh immutable capabilities snapshot combining
+// the cold-path seed capabilities with server-provided LiveConfig sections, preserving nested
+// maps/slices against flat string overwrites while purging keys deleted on FULL_REFRESH.
+func hydrateCapabilitiesFromLiveConfig(cfg *core.Config, seedCaps map[string]interface{}) {
 	livePtr := cfg.LiveConfig.Load()
 	if livePtr == nil {
 		return
 	}
-	if cfg.Capabilities == nil {
-		cfg.Capabilities = make(map[string]interface{})
-	}
+	baseCfg := core.NewConfigWithCapabilities(seedCaps)
+	current := baseCfg.CapabilitiesSnapshot()
 	for section, kv := range *livePtr {
 		if section == "common" || section == "shared" || section == "local" {
 			continue
 		}
-		capMap, ok := cfg.Capabilities[section].(map[string]interface{})
+		capMap, ok := current[section].(map[string]interface{})
 		if !ok {
-			capMap = make(map[string]interface{})
-			cfg.Capabilities[section] = capMap
+			capMap = make(map[string]interface{}, len(kv))
+			current[section] = capMap
 		}
 		for k, v := range kv {
 			switch capMap[k].(type) {
@@ -411,4 +391,5 @@ func hydrateCapabilitiesFromLiveConfig(cfg *core.Config) {
 			capMap[k] = v
 		}
 	}
+	cfg.ReplaceCapabilities(current)
 }

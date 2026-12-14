@@ -155,7 +155,7 @@ capabilities:
 			t.Fatal(err)
 		}
 
-		server, ok := cfg.Capabilities["server"].(map[string]interface{})
+		server, ok := cfg.LookupCapabilityMap("server")
 		if !ok {
 			t.Fatal("expected server map")
 		}
@@ -188,7 +188,7 @@ capabilities:
 			t.Fatal(err)
 		}
 
-		server := cfg.Capabilities["server"].(map[string]interface{})
+		server, _ := cfg.LookupCapabilityMap("server")
 
 		// 8080 should be string
 		if _, ok := server["port"].(string); !ok {
@@ -230,7 +230,7 @@ capabilities:
 			t.Fatal(err)
 		}
 
-		svc := cfg.Capabilities["service"].(map[string]interface{})
+		svc, _ := cfg.LookupCapabilityMap("service")
 		if token, ok := svc["token"].(string); !ok || token != "false" {
 			t.Errorf("expected quoted token to remain string \"false\", got %T (%v)", svc["token"], svc["token"])
 		}
@@ -291,7 +291,7 @@ capabilities:
 			t.Fatalf("Failed to load config: %v", err)
 		}
 
-		trCap, ok := cfg.Capabilities["tele_remote"].(map[string]interface{})
+		trCap, ok := cfg.LookupCapabilityMap("tele_remote")
 		if !ok {
 			t.Fatalf("expected tele_remote capability map")
 		}
@@ -305,4 +305,35 @@ capabilities:
 			t.Errorf("Expected secret to remain encrypted '%s', got '%s'", encValue, token)
 		}
 	})
+}
+
+// -----------------------------------------------------------------------------
+
+func TestLoadCommonFromEnv_EcosystemParameters(t *testing.T) {
+	t.Setenv("NAME", "squad-agent")
+	t.Setenv("BRAIN_ID", "satellite-alpha")
+	t.Setenv("PUBLIC_IP", "10.0.0.42")
+	t.Setenv("RETRY_BASE_MS", "250")
+	t.Setenv("RETRY_MAX_SEC", "12")
+	t.Setenv("REQUEST_TIMEOUT_MS", "3500")
+	t.Setenv("TLS_MODE", "strict")
+	t.Setenv("LOG_LEVEL", "DEBUG")
+	t.Setenv("WIRETAP_ENABLED", "false")
+	t.Setenv("NATS_SUBJECT_PREFIX", "custom-prefix")
+
+	cfg := core.NewDefaultConfig()
+	LoadCommonFromEnv(cfg)
+
+	if cfg.Common.Name != "squad-agent" ||
+		cfg.Common.BrainID != "satellite-alpha" ||
+		cfg.Common.PublicIP != "10.0.0.42" ||
+		cfg.Common.RetryBaseMS != "250" ||
+		cfg.Common.RetryMaxSec != "12" ||
+		cfg.Common.RequestTimeoutMS != "3500" ||
+		cfg.Common.TLSMode != "strict" ||
+		cfg.Common.LogLevel != "DEBUG" ||
+		cfg.Common.WiretapEnabled != "false" ||
+		cfg.Common.SubjectPrefix != "custom-prefix" {
+		t.Fatalf("unexpected CommonConfig after LoadCommonFromEnv: %+v", cfg.Common)
+	}
 }

@@ -24,4 +24,10 @@ message ConfigMsg {
 
     // Internal monotonic revision or heartbeat-prevention field
     uint64 Version = 3;
+
+    // Unique identifier for request/response correlation.
+    string request_id = 4;
+
+    // Server incarnation identifier generated at config-server startup.
+    string server_epoch = 5;
 }

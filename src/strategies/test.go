@@ -85,6 +85,13 @@ func (s *TestStrategy) SetWithOCC(cfg *core.Config, updates map[string]map[strin
 
 // -----------------------------------------------------------------------------
 
+// SetWithOutcome pushes updates with OCC validation and returns an explicit WriteOutcome.
+func (s *TestStrategy) SetWithOutcome(cfg *core.Config, updates map[string]map[string]string, expectedVersion uint64) (core.WriteOutcome, error) {
+	return s.delegate().SetWithOutcome(cfg, updates, expectedVersion)
+}
+
+// -----------------------------------------------------------------------------
+
 // DeleteKeys sends key deletion request to the server.
 func (s *TestStrategy) DeleteKeys(cfg *core.Config, deletions map[string][]string) error {
 	return s.delegate().DeleteKeys(cfg, deletions)
@@ -95,6 +102,13 @@ func (s *TestStrategy) DeleteKeys(cfg *core.Config, deletions map[string][]strin
 // DeleteKeysWithOCC sends key deletion request to the server with OCC validation.
 func (s *TestStrategy) DeleteKeysWithOCC(cfg *core.Config, deletions map[string][]string, expectedVersion uint64) error {
 	return s.delegate().DeleteKeysWithOCC(cfg, deletions, expectedVersion)
+}
+
+// -----------------------------------------------------------------------------
+
+// DeleteKeysWithOutcome sends key deletion request with OCC and returns an explicit WriteOutcome.
+func (s *TestStrategy) DeleteKeysWithOutcome(cfg *core.Config, deletions map[string][]string, expectedVersion uint64) (core.WriteOutcome, error) {
+	return s.delegate().DeleteKeysWithOutcome(cfg, deletions, expectedVersion)
 }
 
 // -----------------------------------------------------------------------------

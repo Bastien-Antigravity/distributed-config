@@ -15,6 +15,7 @@ package facade
 // =============================================================================
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -22,6 +23,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/Bastien-Antigravity/distributed-config/src/core"
 )
 
 // -----------------------------------------------------------------------------
@@ -81,29 +84,48 @@ func TestNewConfig(t *testing.T) {
 				triggered.Store(true)
 			})
 
-			_ = cfg.SetSingle("TEST_SECTION", "TEST_KEY", "TEST_VAL")
+			setErr := cfg.SetSingle("TEST_SECTION", "TEST_KEY", "TEST_VAL")
 
 			if cfg.strategy != nil {
 				expectTrigger := profile == "standalone" || profile == "staging"
 
-				if expectTrigger && !triggered.Load() {
-					t.Errorf("NewConfig(%s): SetSingle should have triggered the local callback", profile)
-				} else if !expectTrigger && triggered.Load() {
-					t.Errorf("NewConfig(%s): SetSingle should NOT have triggered the local callback (Strict Eventing)", profile)
-				}
-
 				if expectTrigger {
+					if setErr != nil {
+						t.Errorf("NewConfig(%s): SetSingle failed unexpectedly: %v", profile, setErr)
+					}
+					if !triggered.Load() {
+						t.Errorf("NewConfig(%s): SetSingle should have triggered the local callback", profile)
+					}
 					mu.Lock()
 					gotVal := capturedUpdates["TEST_SECTION"]["TEST_KEY"]
 					mu.Unlock()
 					if gotVal != "TEST_VAL" {
 						t.Errorf("NewConfig(%s): Callback captured wrong value: %v", profile, gotVal)
 					}
+					if cfg.Get("TEST_SECTION", "TEST_KEY") != "TEST_VAL" {
+						t.Errorf("NewConfig(%s): Get should return values set via SetSingle", profile)
+					}
+				} else {
+					// Offline production/test profiles must reject distributed writes without silent local mutation.
+					if !errors.Is(setErr, core.ErrConfigServerOffline) {
+						t.Errorf("NewConfig(%s): expected ErrConfigServerOffline when server is offline, got %v", profile, setErr)
+					}
+					if triggered.Load() {
+						t.Errorf("NewConfig(%s): SetSingle should NOT have triggered the local callback when offline", profile)
+					}
+					if cfg.Get("TEST_SECTION", "TEST_KEY") != "" {
+						t.Errorf("NewConfig(%s): offline SetSingle must not silently mutate local state, got %q", profile, cfg.Get("TEST_SECTION", "TEST_KEY"))
+					}
+					outcome, localErr := cfg.SetLocalOnly(map[string]map[string]string{
+						"TEST_SECTION": {"TEST_KEY": "LOCAL_OVERRIDE"},
+					})
+					if localErr != nil || outcome != core.WriteLocalOnly {
+						t.Errorf("NewConfig(%s): SetLocalOnly failed: outcome=%v err=%v", profile, outcome, localErr)
+					}
+					if cfg.Get("TEST_SECTION", "TEST_KEY") != "LOCAL_OVERRIDE" {
+						t.Errorf("NewConfig(%s): SetLocalOnly did not apply local value", profile)
+					}
 				}
-			}
-
-			if cfg.Get("TEST_SECTION", "TEST_KEY") != "TEST_VAL" {
-				t.Errorf("NewConfig(%s): Get should return values set via SetSingle", profile)
 			}
 		})
 	}
@@ -187,4 +209,62 @@ func TestFacade_OCCAndDeletions(t *testing.T) {
 	if cfg.Get("SHARED_SEC", "PARAM") != "VALUE" {
 		t.Errorf("Expected SHARED_SEC.PARAM=VALUE, got %v", cfg.Get("SHARED_SEC", "PARAM"))
 	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestNewConfigE_FailFastAndWriteOutcomes(t *testing.T) {
+	t.Run("InvalidProfileFailsFast", func(t *testing.T) {
+		cfg, err := NewConfigE("unknown-profile")
+		if err == nil || cfg != nil {
+			t.Fatalf("expected error and nil config for invalid profile, got cfg=%v err=%v", cfg, err)
+		}
+	})
+
+	t.Run("MissingStandaloneFileFailsFast", func(t *testing.T) {
+		t.Setenv("CONFIG_PATH", filepath.Join(t.TempDir(), "does-not-exist.yaml"))
+		cfg, err := NewConfigE("standalone")
+		if err == nil || cfg != nil {
+			t.Fatalf("expected error and nil config when standalone file is missing, got cfg=%v err=%v", cfg, err)
+		}
+	})
+
+	t.Run("OfflineProductionWriteReturnsRejectedOutcome", func(t *testing.T) {
+		writeTempConfigFixture(t)
+		cfg, err := NewConfigE("production")
+		if err != nil {
+			t.Fatalf("expected offline cloud boot with valid seed to succeed, got: %v", err)
+		}
+		defer func() { _ = cfg.Close() }()
+
+		outcome, err := cfg.SetWithOutcome(map[string]map[string]string{"sec": {"k": "v"}}, 0)
+		if outcome != core.WriteRejected || !errors.Is(err, core.ErrConfigServerOffline) {
+			t.Fatalf("expected (WriteRejected, ErrConfigServerOffline), got (%v, %v)", outcome, err)
+		}
+		if got := cfg.Get("sec", "k"); got != "" {
+			t.Fatalf("expected rejected write not to mutate local config, got %q", got)
+		}
+
+		delOutcome, delErr := cfg.DeleteKeysWithOutcome(map[string][]string{"sec": {"k"}}, 0)
+		if delOutcome != core.WriteRejected || !errors.Is(delErr, core.ErrConfigServerOffline) {
+			t.Fatalf("expected delete (WriteRejected, ErrConfigServerOffline), got (%v, %v)", delOutcome, delErr)
+		}
+	})
+
+	t.Run("StandaloneReturnsLocalOnlyOutcome", func(t *testing.T) {
+		writeTempConfigFixture(t)
+		cfg, err := NewConfigE("standalone")
+		if err != nil {
+			t.Fatalf("expected standalone NewConfigE to succeed, got: %v", err)
+		}
+		defer func() { _ = cfg.Close() }()
+
+		outcome, err := cfg.SetWithOutcome(map[string]map[string]string{"sec": {"k": "v"}}, 0)
+		if err != nil || outcome != core.WriteLocalOnly {
+			t.Fatalf("expected (WriteLocalOnly, nil), got (%v, %v)", outcome, err)
+		}
+		if got := cfg.Get("sec", "k"); got != "v" {
+			t.Fatalf("expected sec.k='v', got %q", got)
+		}
+	})
 }

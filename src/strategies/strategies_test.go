@@ -21,6 +21,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -111,7 +113,7 @@ func TestCloudStrategy_Production(t *testing.T) {
 			t.Errorf("Expected CloudStrategy (production) to fail-fast due to missing mandatory configuration (Log/Config Server)")
 		}
 
-		if cfg.Capabilities != nil && cfg.Capabilities["log_server"] != nil {
+		if _, hasLog := cfg.LookupCapabilityRaw("log_server"); hasLog {
 			t.Errorf("Should not have generated any capabilities for production missing file.")
 		}
 	})
@@ -125,8 +127,8 @@ capabilities:
     ip: "127.0.0.2"
     port: "5000"
   config_server:
-    ip: "192.168.1.100"
-    port: "3306"
+    ip: "127.0.0.1"
+    port: "19306"
 `
 		_ = os.WriteFile("production.yaml", []byte(badProdYaml), 0644)
 
@@ -189,7 +191,7 @@ capabilities:
     port: "5000"
   config_server:
     ip: "127.0.0.2"
-    port: "3306"
+    port: "19306"
 `
 		_ = os.WriteFile("test.yaml", []byte(testYaml), 0644)
 
@@ -380,28 +382,26 @@ capabilities:
 // -----------------------------------------------------------------------------
 
 func TestSyncCapabilitiesToLiveConfig_SkipsWildcardBindIPs(t *testing.T) {
-	cfg := &core.Config{
-		Logger: &strategyTestLogger{t: t},
-		Capabilities: map[string]interface{}{
-			"notif_server": map[string]interface{}{
-				"ip":        "0.0.0.0",
-				"grpc_ip":   "::",
-				"rest_ip":   " 0.0.0.0 ",
-				"port":      1027,
-				"grpc_port": 1028,
-			},
-			"log_server": map[string]string{
-				"ip":      " :: ",
-				"grpc_ip": "0.0.0.0",
-				"rest_ip": "127.0.0.2",
-				"port":    "9020",
-			},
-			"peer_service": map[string]interface{}{
-				"ip":   "notif-server",
-				"port": "5005",
-			},
+	cfg := core.NewConfigWithCapabilities(map[string]interface{}{
+		"notif_server": map[string]interface{}{
+			"ip":        "0.0.0.0",
+			"grpc_ip":   "::",
+			"rest_ip":   " 0.0.0.0 ",
+			"port":      1027,
+			"grpc_port": 1028,
 		},
-	}
+		"log_server": map[string]string{
+			"ip":      " :: ",
+			"grpc_ip": "0.0.0.0",
+			"rest_ip": "127.0.0.2",
+			"port":    "9020",
+		},
+		"peer_service": map[string]interface{}{
+			"ip":   "notif-server",
+			"port": "5005",
+		},
+	})
+	cfg.Logger = &strategyTestLogger{t: t}
 	// Pre-seed peer-routable DNS addresses as if fetched from config-server.
 	cfg.Set(map[string]map[string]string{
 		"notif_server": {
@@ -951,6 +951,109 @@ capabilities:
 	}
 	if got := cfg.Get("log_server", "port"); got != "9020" {
 		t.Fatalf("expected local capability log_server.port='9020' preserved across sync, got %q", got)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestCloudStrategy_WildcardIPv4AndBracketedIPv6FilteredFromLiveConfig(t *testing.T) {
+	cfg := core.NewDefaultConfig()
+	cfg.ReplaceCapabilities(map[string]interface{}{
+		"ipv4_wildcard": map[string]interface{}{
+			"ip":      "0.0.0.0",
+			"grpc_ip": "0.0.0.0",
+			"port":    "8080",
+		},
+		"ipv6_bare": map[string]interface{}{
+			"ip":      "::",
+			"rest_ip": "::",
+			"port":    "8090",
+		},
+		"ipv6_bracketed": map[string]interface{}{
+			"ip":   "[::]",
+			"port": "8090",
+		},
+		"routable_svc": map[string]interface{}{
+			"ip":   "127.0.0.1",
+			"port": "9090",
+		},
+	})
+
+	syncCapabilitiesToLiveConfig(cfg)
+
+	if got := cfg.Get("ipv4_wildcard", "ip"); got != "" {
+		t.Fatalf("expected 0.0.0.0 to be filtered from LiveConfig, got %q", got)
+	}
+	if got := cfg.Get("ipv4_wildcard", "grpc_ip"); got != "" {
+		t.Fatalf("expected 0.0.0.0 grpc_ip to be filtered from LiveConfig, got %q", got)
+	}
+	if got := cfg.Get("ipv6_bare", "ip"); got != "" {
+		t.Fatalf("expected :: to be filtered from LiveConfig, got %q", got)
+	}
+	if got := cfg.Get("ipv6_bracketed", "ip"); got != "" {
+		t.Fatalf("expected [::] to be filtered from LiveConfig, got %q", got)
+	}
+	if got := cfg.Get("routable_svc", "ip"); got != "127.0.0.1" {
+		t.Fatalf("expected routable IP 127.0.0.1 to sync to LiveConfig, got %q", got)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestCloudStrategy_DuplicatePortsFailsFastBeforeContactingServer(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	var accepted atomic.Int32
+	go func() {
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			accepted.Add(1)
+			_ = conn.Close()
+		}
+	}()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	yamlPath := filepath.Join(t.TempDir(), "dup.yaml")
+	yamlContent := fmt.Sprintf(`
+common:
+  name: "dup-test"
+capabilities:
+  config_server:
+    ip: "127.0.0.1"
+    port: "%d"
+  log_server:
+    ip: "127.0.0.1"
+    port: "19020"
+  svc1:
+    ip: "[::]"
+    port: "8090"
+  svc2:
+    ip: "[::1]"
+    port: "8090"
+`, port)
+	if err := os.WriteFile(yamlPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CONFIG_PATH", yamlPath)
+
+	cfg := core.NewDefaultConfig()
+	cfg.Logger = &strategyTestLogger{t: t}
+	strategy := &CloudStrategy{Profile: "test", RequireFile: true}
+	defer func() { _ = strategy.Close() }()
+
+	loadErr := strategy.Load(cfg)
+	if loadErr == nil || !strings.Contains(loadErr.Error(), "duplicate endpoint detected") {
+		t.Fatalf("expected duplicate endpoint error on Load, got: %v", loadErr)
+	}
+	if got := accepted.Load(); got != 0 {
+		t.Fatalf("expected 0 TCP connections to config_server before validation fails, got %d", got)
 	}
 }
 

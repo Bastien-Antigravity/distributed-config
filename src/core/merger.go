@@ -15,6 +15,8 @@ package core
 // - source: Overriding higher-precedence map.
 // =============================================================================
 
+import "fmt"
+
 // -----------------------------------------------------------------------------
 
 // DeepMerge recursively merges source into target.
@@ -35,4 +37,67 @@ func DeepMerge(target, source map[string]interface{}) map[string]interface{} {
 		}
 	}
 	return target
+}
+
+// -----------------------------------------------------------------------------
+
+// ShareConfig merges the provided configuration updates into the LiveConfig.
+// It accepts either map[string]map[string]string (multi-section)
+// or map[string]string (single section, using "shared" as default).
+func (c *Config) ShareConfig(payload interface{}) error {
+	updates, err := ParseSharePayload(payload)
+	if err != nil {
+		return err
+	}
+	c.Set(updates)
+	return nil
+}
+
+// ParseSharePayload converts a generic payload into a structured configuration update map.
+// Supports map[string]map[string]string, map[string]string, and map[string]interface{}.
+func ParseSharePayload(payload interface{}) (map[string]map[string]string, error) {
+	if payload == nil {
+		return nil, nil
+	}
+
+	var updates map[string]map[string]string
+
+	switch p := payload.(type) {
+	case map[string]map[string]string:
+		updates = p
+	case map[string]string:
+		updates = map[string]map[string]string{
+			"shared": p,
+		}
+	case map[string]interface{}:
+		updates = make(map[string]map[string]string)
+		for k, v := range p {
+			if nestedMap, ok := v.(map[string]interface{}); ok {
+				section := make(map[string]string)
+				for nk, nv := range nestedMap {
+					if s, ok := nv.(string); ok {
+						section[nk] = s
+					} else {
+						section[nk] = fmt.Sprintf("%v", nv)
+					}
+				}
+				updates[k] = section
+			} else if nestedMap, ok := v.(map[string]string); ok {
+				updates[k] = nestedMap
+			} else {
+				if updates["shared"] == nil {
+					updates["shared"] = make(map[string]string)
+				}
+				if s, ok := v.(string); ok {
+					updates["shared"][k] = s
+				} else {
+					updates["shared"][k] = fmt.Sprintf("%v", v)
+				}
+			}
+		}
+	default:
+		return nil, fmt.Errorf("unsupported payload type for ShareConfig: %T", payload)
+	}
+
+	return updates, nil
 }

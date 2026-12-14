@@ -15,7 +15,9 @@ package loader
 // =============================================================================
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -37,18 +39,19 @@ var envRegex = regexp.MustCompile(`\$\{([^}]+)\}`)
 // LoadConfigFromFile loads the core configuration from disk.
 // Fails fast if the file does not exist (never creates static fallback YAML files).
 func LoadConfigFromFile(config *models.Config, filePath string) error {
-	if _, err := os.Stat(filePath); os.IsNotExist(err) {
-		return fmt.Errorf("config file not found: %s", filePath)
-	}
 	err := LoadYAML(filePath, config)
-	if err == nil {
-		if svcName := strings.TrimSpace(config.Common.Name); svcName != "" {
-			secret.SetDefaultServiceName(svcName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("config file not found: %s", filePath)
 		}
-		config.Logger.Info("Config Loaded from File: %s", filePath)
-		loadPublicKey(config)
+		return err
 	}
-	return err
+	if svcName := strings.TrimSpace(config.Common.Name); svcName != "" {
+		secret.SetDefaultServiceName(svcName)
+	}
+	config.Logger.Info("Config Loaded from File: %s", filePath)
+	loadPublicKey(config)
+	return nil
 }
 
 // -----------------------------------------------------------------------------
@@ -60,60 +63,81 @@ func loadPublicKey(config *models.Config) {
 	if path == "" {
 		// 2. Check per-service scoped public key (<BASTIEN_PUBLIC_KEYS_DIR:-/etc/bastien/pubkeys>/<slug>.pub)
 		if svcName := strings.TrimSpace(config.Common.Name); svcName != "" {
-			pubDir := strings.TrimSpace(os.Getenv("BASTIEN_PUBLIC_KEYS_DIR"))
-			if pubDir == "" {
-				pubDir = "/etc/bastien/pubkeys"
-			}
-			slug := strings.ReplaceAll(strings.ToLower(svcName), "_", "-")
-			for _, ext := range []string{".pub", ".pem"} {
-				cand := filepath.Join(pubDir, slug+ext)
-				if info, err := os.Stat(cand); err == nil && !info.IsDir() {
-					path = cand
-					break
+			if norm, err := secret.NormalizeServiceName(svcName); err == nil {
+				pubDir := strings.TrimSpace(os.Getenv("BASTIEN_PUBLIC_KEYS_DIR"))
+				if pubDir == "" {
+					pubDir = "/etc/bastien/pubkeys"
+				}
+				if root, openRootErr := os.OpenRoot(pubDir); openRootErr == nil {
+					defer root.Close()
+					slug := strings.ReplaceAll(norm, "_", "-")
+					for _, ext := range []string{".pub", ".pem"} {
+						cand := slug + ext
+						file, openErr := root.Open(cand)
+						if openErr != nil {
+							continue
+						}
+						info, statErr := file.Stat()
+						if statErr != nil || !info.Mode().IsRegular() || info.Size() > (1<<20) {
+							_ = file.Close()
+							continue
+						}
+						content, readErr := io.ReadAll(io.LimitReader(file, (1<<20)+1))
+						_ = file.Close()
+						if readErr == nil && len(content) <= (1<<20) {
+							config.Common.PublicKey = strings.TrimSpace(string(content))
+							config.Logger.Info("Public Key Loaded from %s", filepath.Join(pubDir, cand))
+							return
+						}
+					}
 				}
 			}
 		}
 	}
+	candidates := []string{path}
 	if path == "" {
-		// 3. Check standard production path
-		path = "/etc/bastien/public.pem"
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			// 4. Local fallback
-			path = "./public.pem"
-		}
+		candidates = []string{"/etc/bastien/public.pem", "./public.pem"}
 	}
-
-	if info, err := os.Stat(path); err == nil && !info.IsDir() {
-		content, err := os.ReadFile(path)
-		if err == nil {
-			config.Common.PublicKey = strings.TrimSpace(string(content))
-			config.Logger.Info("Public Key Loaded from %s", path)
+	for _, cand := range candidates {
+		content, err := os.ReadFile(cand)
+		if err != nil {
+			continue
 		}
+		config.Common.PublicKey = strings.TrimSpace(string(content))
+		config.Logger.Info("Public Key Loaded from %s", cand)
+		return
 	}
 }
 
 // -----------------------------------------------------------------------------
+
+// LoadConfigFromFileOptional loads YAML when present, returning (loaded, err) without a separate stat check.
+// If the file is missing and CONFIG_PATH is not explicitly set, it returns (false, nil) for server/env discovery.
+func LoadConfigFromFileOptional(config *models.Config, filePath string) (bool, error) {
+	err := LoadYAML(filePath, config)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if strings.TrimSpace(os.Getenv("CONFIG_PATH")) != "" {
+				return false, fmt.Errorf("explicit CONFIG_PATH file not found: %s", filePath)
+			}
+			config.Logger.Info("Config file missing at '%s'. Proceeding with Environment/Server discovery...", filePath)
+			return false, nil
+		}
+		return false, err
+	}
+	if svcName := strings.TrimSpace(config.Common.Name); svcName != "" {
+		secret.SetDefaultServiceName(svcName)
+	}
+	loadPublicKey(config)
+	return true, nil
+}
 
 // LoadConfigFromFileSafe loads the YAML configuration with safety checks.
 // Behavior: If the file is missing, it returns nil (no error). It DOES NOT
 // generate skeletons. This allows for Environment-First bootstrapping where
 // config tags like CF_IP/CF_PORT are provided via ENV variables.
 func LoadConfigFromFileSafe(config *models.Config, filePath string) error {
-	if _, err := os.Stat(filePath); os.IsNotExist(err) {
-		if strings.TrimSpace(os.Getenv("CONFIG_PATH")) != "" {
-			return fmt.Errorf("explicit CONFIG_PATH file not found: %s", filePath)
-		}
-		config.Logger.Info("Config file missing at '%s'. Proceeding with Environment/Server discovery...", filePath)
-		return nil
-	}
-
-	err := LoadYAML(filePath, config)
-	if err == nil {
-		if svcName := strings.TrimSpace(config.Common.Name); svcName != "" {
-			secret.SetDefaultServiceName(svcName)
-		}
-		loadPublicKey(config)
-	}
+	_, err := LoadConfigFromFileOptional(config, filePath)
 	return err
 }
 
@@ -180,11 +204,7 @@ func LoadYAML(filePath string, target interface{}) error {
 
 		// Preserve existing capabilities and local sections before root.Decode(cfg),
 		// because yaml.Node.Decode mutates non-nil maps in-place and overwrites sub-keys.
-		var existingCaps map[string]interface{}
-		if len(cfg.Capabilities) > 0 {
-			existingCaps = models.DeepMerge(make(map[string]interface{}), cfg.Capabilities)
-			cfg.Capabilities = nil
-		}
+		existingCaps := cfg.CapabilitiesSnapshot()
 		var existingLocal map[string]interface{}
 		if len(cfg.Local) > 0 {
 			existingLocal = models.DeepMerge(make(map[string]interface{}), cfg.Local)
@@ -198,12 +218,11 @@ func LoadYAML(filePath string, target interface{}) error {
 
 		// 2. Perform Deep Merge on Capabilities so existing sub-keys are preserved and overridden by file keys
 		if caps, ok := raw["capabilities"].(map[string]interface{}); ok {
-			cfg.Capabilities = models.DeepMerge(existingCaps, caps)
+			cfg.ReplaceCapabilities(models.DeepMerge(existingCaps, caps))
 		} else if len(existingCaps) > 0 {
-			cfg.Capabilities = models.DeepMerge(existingCaps, cfg.Capabilities)
-		}
-		if cfg.Capabilities == nil {
-			cfg.Capabilities = make(map[string]interface{})
+			cfg.ReplaceCapabilities(models.DeepMerge(existingCaps, cfg.CapabilitiesSnapshot()))
+		} else if !cfg.HasCapabilities() {
+			cfg.ReplaceCapabilities(make(map[string]interface{}))
 		}
 
 		// 3. Perform Deep Merge on Local so existing sub-keys are preserved and overridden by file keys

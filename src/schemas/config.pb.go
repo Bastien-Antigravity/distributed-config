@@ -92,7 +92,11 @@ type ConfigMsg struct {
 	// This removes the need for infinite Protobuf model coupling.
 	Payload []byte `protobuf:"bytes,2,opt,name=Payload,proto3" json:"Payload,omitempty"`
 	// Internal monotonic revision or heartbeat-prevention field
-	Version       uint64 `protobuf:"varint,3,opt,name=Version,proto3" json:"Version,omitempty"`
+	Version uint64 `protobuf:"varint,3,opt,name=Version,proto3" json:"Version,omitempty"`
+	// Unique identifier for request/response correlation.
+	RequestId string `protobuf:"bytes,4,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	// Server incarnation identifier generated at config-server startup.
+	ServerEpoch   string `protobuf:"bytes,5,opt,name=server_epoch,json=serverEpoch,proto3" json:"server_epoch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -148,15 +152,32 @@ func (x *ConfigMsg) GetVersion() uint64 {
 	return 0
 }
 
+func (x *ConfigMsg) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *ConfigMsg) GetServerEpoch() string {
+	if x != nil {
+		return x.ServerEpoch
+	}
+	return ""
+}
+
 var File_config_proto protoreflect.FileDescriptor
 
 const file_config_proto_rawDesc = "" +
 	"\n" +
-	"\fconfig.proto\x12\x06config\"\xf7\x01\n" +
+	"\fconfig.proto\x12\x06config\"\xb9\x02\n" +
 	"\tConfigMsg\x12/\n" +
 	"\aCommand\x18\x01 \x01(\x0e2\x15.config.ConfigMsg.CmdR\aCommand\x12\x18\n" +
 	"\aPayload\x18\x02 \x01(\fR\aPayload\x12\x18\n" +
-	"\aVersion\x18\x03 \x01(\x04R\aVersion\"\x84\x01\n" +
+	"\aVersion\x18\x03 \x01(\x04R\aVersion\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x04 \x01(\tR\trequestId\x12!\n" +
+	"\fserver_epoch\x18\x05 \x01(\tR\vserverEpoch\"\x84\x01\n" +
 	"\x03Cmd\x12\f\n" +
 	"\bGET_SYNC\x10\x00\x12\f\n" +
 	"\bPUT_SYNC\x10\x01\x12\x12\n" +

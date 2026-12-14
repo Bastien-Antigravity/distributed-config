@@ -17,6 +17,8 @@ package core
 import (
 	"sync"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // -----------------------------------------------------------------------------
@@ -115,9 +117,7 @@ func TestConfig_ShareConfig(t *testing.T) {
 
 func TestConfig_ValidateMandatoryServices(t *testing.T) {
 	t.Run("FailOnMissingServices", func(t *testing.T) {
-		cfg := &Config{
-			Capabilities: make(map[string]interface{}),
-		}
+		cfg := NewConfigWithCapabilities(make(map[string]interface{}))
 		err := cfg.ValidateMandatoryServices()
 		if err == nil {
 			t.Error("Expected validation to fail on empty capabilities")
@@ -125,12 +125,10 @@ func TestConfig_ValidateMandatoryServices(t *testing.T) {
 	})
 
 	t.Run("PassOnValidServices", func(t *testing.T) {
-		cfg := &Config{
-			Capabilities: map[string]interface{}{
-				"log_server":    map[string]interface{}{"ip": "10.0.0.1", "port": "9000"},
-				"config_server": map[string]interface{}{"ip": "10.0.0.1", "port": "3000"},
-			},
-		}
+		cfg := NewConfigWithCapabilities(map[string]interface{}{
+			"log_server":    map[string]interface{}{"ip": "10.0.0.1", "port": "9000"},
+			"config_server": map[string]interface{}{"ip": "10.0.0.1", "port": "3000"},
+		})
 		err := cfg.ValidateMandatoryServices()
 		if err != nil {
 			t.Errorf("Expected validation to pass, got: %v", err)
@@ -139,31 +137,29 @@ func TestConfig_ValidateMandatoryServices(t *testing.T) {
 }
 
 func TestConfig_ShadowPort(t *testing.T) {
-	cfg := &Config{
-		Capabilities: map[string]interface{}{
-			"my_service": map[string]interface{}{
-				"ip":   "127.0.0.1",
-				"port": "8000",
-			},
-			"grpc_fallback_service": map[string]interface{}{
-				"ip":        "127.0.0.1",
-				"port":      "8000",
-				"grpc_port": "9998",
-			},
-			"explicit_service": map[string]interface{}{
-				"ip":        "127.0.0.1",
-				"port":      "8000",
-				"grpc_ip":   "127.0.0.2",
-				"grpc_port": "9999",
-				"rest_port": "8080",
-			},
-			"explicit_rest_service": map[string]interface{}{
-				"ip":        "127.0.0.1",
-				"rest_ip":   "127.0.0.3",
-				"rest_port": "8081",
-			},
+	cfg := NewConfigWithCapabilities(map[string]interface{}{
+		"my_service": map[string]interface{}{
+			"ip":   "127.0.0.1",
+			"port": "8000",
 		},
-	}
+		"grpc_fallback_service": map[string]interface{}{
+			"ip":        "127.0.0.1",
+			"port":      "8000",
+			"grpc_port": "9998",
+		},
+		"explicit_service": map[string]interface{}{
+			"ip":        "127.0.0.1",
+			"port":      "8000",
+			"grpc_ip":   "127.0.0.2",
+			"grpc_port": "9999",
+			"rest_port": "8080",
+		},
+		"explicit_rest_service": map[string]interface{}{
+			"ip":        "127.0.0.1",
+			"rest_ip":   "127.0.0.3",
+			"rest_port": "8081",
+		},
+	})
 	initialMap := make(map[string]map[string]string)
 	cfg.LiveConfig.Store(&initialMap)
 
@@ -252,25 +248,23 @@ func TestConfig_Concurrency(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 func TestConfig_WildcardBindPreservedOverLiveConfig(t *testing.T) {
-	cfg := &Config{
-		Capabilities: map[string]interface{}{
-			"notif_server": map[string]interface{}{
-				"ip":        "0.0.0.0",
-				"port":      "1026",
-				"grpc_port": "1027",
-				"rest_port": "1029",
-			},
-			"ipv6_service": map[string]interface{}{
-				"ip":   "::",
-				"port": "7000",
-			},
-			"peer_service": map[string]interface{}{
-				"ip":        "127.0.0.1",
-				"port":      "8000",
-				"rest_port": "8080",
-			},
+	cfg := NewConfigWithCapabilities(map[string]interface{}{
+		"notif_server": map[string]interface{}{
+			"ip":        "0.0.0.0",
+			"port":      "1026",
+			"grpc_port": "1027",
+			"rest_port": "1029",
 		},
-	}
+		"ipv6_service": map[string]interface{}{
+			"ip":   "::",
+			"port": "7000",
+		},
+		"peer_service": map[string]interface{}{
+			"ip":        "127.0.0.1",
+			"port":      "8000",
+			"rest_port": "8080",
+		},
+	})
 	initialMap := make(map[string]map[string]string)
 	cfg.LiveConfig.Store(&initialMap)
 
@@ -381,14 +375,12 @@ func TestConfig_ConcurrentWritersNoLostUpdates(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 func TestConfig_DynamicCapabilityGetAddress(t *testing.T) {
-	cfg := &Config{
-		Capabilities: map[string]interface{}{
-			"static_service": map[string]interface{}{
-				"ip":   "127.0.0.1",
-				"port": "8000",
-			},
+	cfg := NewConfigWithCapabilities(map[string]interface{}{
+		"static_service": map[string]interface{}{
+			"ip":   "127.0.0.1",
+			"port": "8000",
 		},
-	}
+	})
 	initialMap := make(map[string]map[string]string)
 	cfg.LiveConfig.Store(&initialMap)
 
@@ -433,14 +425,14 @@ func TestConfig_DynamicCapabilityGetAddress(t *testing.T) {
 
 func TestConfig_ResolveCapabilityAndVersion(t *testing.T) {
 	cfg := NewDefaultConfig()
-	cfg.Capabilities["db"] = map[string]interface{}{
+	cfg.SetCapability("db", map[string]interface{}{
 		"ip":        "10.0.0.1",
 		"port":      5432,
 		"rest_port": 8080,
 		"pool":      "10",
 		"servers":   []interface{}{"nats://127.0.0.1:4222"},
 		"dashboard": map[string]interface{}{"ip": "127.0.0.1", "port": "8082"},
-	}
+	})
 
 	cfg.Set(map[string]map[string]string{
 		"db": {
@@ -515,7 +507,7 @@ func TestConfig_SplitBindAndAdvertiseHostDiscovery(t *testing.T) {
 	// 1. On notif-server itself (own capability), bind_ip/ip wins over advertise_ip.
 	ownCfg := NewDefaultConfig()
 	ownCfg.Common.Name = "notif-server"
-	ownCfg.Capabilities = caps
+	ownCfg.ReplaceCapabilities(caps)
 
 	if addr, err := ownCfg.GetAddress("notif_server"); err != nil || addr != "0.0.0.0:1026" {
 		t.Fatalf("expected own TCP listen addr 0.0.0.0:1026, got %q (err=%v)", addr, err)
@@ -530,7 +522,7 @@ func TestConfig_SplitBindAndAdvertiseHostDiscovery(t *testing.T) {
 	// 2. On peer web-interface, advertise_ip wins for TCP, gRPC, REST, and GetCapability.
 	peerCfg := NewDefaultConfig()
 	peerCfg.Common.Name = "web-interface"
-	peerCfg.Capabilities = caps
+	peerCfg.ReplaceCapabilities(caps)
 
 	if addr, err := peerCfg.GetAddress("notif_server"); err != nil || addr != "100.64.0.22:1026" {
 		t.Fatalf("expected peer TCP addr 100.64.0.22:1026, got %q (err=%v)", addr, err)
@@ -551,6 +543,82 @@ func TestConfig_SplitBindAndAdvertiseHostDiscovery(t *testing.T) {
 	}
 	if notifCap.IP != "100.64.0.22" {
 		t.Fatalf("expected peer GetCapability IP 100.64.0.22, got %q", notifCap.IP)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestNewDefaultConfig_EcosystemCoherenceAndCommonLookup(t *testing.T) {
+	cfg := NewDefaultConfig()
+
+	// Identity & network fields must start empty (zero silent "common" / "127.0.0.1" fallback).
+	if cfg.Common.Name != "" || cfg.Common.BrainID != "" || cfg.Common.PublicIP != "" || cfg.Common.PublicKey != "" || cfg.Common.WiretapEnabled != "" {
+		t.Fatalf("expected empty identity/network defaults, got %+v", cfg.Common)
+	}
+
+	// Operational ecosystem defaults must match named baseline constants.
+	if cfg.Common.RetryBaseMS != DefaultRetryBaseMS ||
+		cfg.Common.RetryMaxSec != DefaultRetryMaxSec ||
+		cfg.Common.RequestTimeoutMS != DefaultRequestTimeoutMS ||
+		cfg.Common.TLSMode != DefaultTLSMode ||
+		cfg.Common.LogLevel != DefaultLogLevel ||
+		cfg.Common.SubjectPrefix != DefaultSubjectPrefix {
+		t.Fatalf("unexpected ecosystem operational defaults: %+v", cfg.Common)
+	}
+
+	// Standalone Get("common", ...) resolves from CommonConfig when LiveConfig["common"] is empty.
+	if got := cfg.Get("common", "request_timeout_ms"); got != DefaultRequestTimeoutMS {
+		t.Fatalf("expected Get(common, request_timeout_ms)=%q, got %q", DefaultRequestTimeoutMS, got)
+	}
+	if got := cfg.Get("common", "tls_mode"); got != DefaultTLSMode {
+		t.Fatalf("expected Get(common, tls_mode)=%q, got %q", DefaultTLSMode, got)
+	}
+	if got := cfg.Get("common", "subject_prefix"); got != DefaultSubjectPrefix {
+		t.Fatalf("expected Get(common, subject_prefix)=%q, got %q", DefaultSubjectPrefix, got)
+	}
+
+	// LiveConfig["common"] overrides static CommonConfig on Get("common", ...).
+	cfg.Set(map[string]map[string]string{
+		"common": {
+			"wiretap_enabled": "true",
+			"log_level":       "DEBUG",
+		},
+	})
+	if got := cfg.Get("common", "wiretap_enabled"); got != "true" {
+		t.Fatalf("expected live override wiretap_enabled=true, got %q", got)
+	}
+	if got := cfg.Get("common", "log_level"); got != "DEBUG" {
+		t.Fatalf("expected live override log_level=DEBUG, got %q", got)
+	}
+
+	// YAML decoding preserves unquoted boolean wiretap_enabled as string and populates ecosystem Common fields.
+	yamlDoc := `
+common:
+  name: web-interface
+  brain_id: obsidian-brain
+  public_ip: 127.0.0.1
+  request_timeout_ms: "2500"
+  tls_mode: strict
+  log_level: WARNING
+  wiretap_enabled: false
+  subject_prefix: custom-fleet
+`
+	parsed := NewDefaultConfig()
+	if err := yaml.Unmarshal([]byte(yamlDoc), parsed); err != nil {
+		t.Fatalf("yaml.Unmarshal failed: %v", err)
+	}
+	if parsed.Common.Name != "web-interface" ||
+		parsed.Common.BrainID != "obsidian-brain" ||
+		parsed.Common.PublicIP != "127.0.0.1" ||
+		parsed.Common.RequestTimeoutMS != "2500" ||
+		parsed.Common.TLSMode != "strict" ||
+		parsed.Common.LogLevel != "WARNING" ||
+		parsed.Common.WiretapEnabled != "false" ||
+		parsed.Common.SubjectPrefix != "custom-fleet" {
+		t.Fatalf("unexpected decoded CommonConfig: %+v", parsed.Common)
+	}
+	if got := parsed.Get("common", "wiretap_enabled"); got != "false" {
+		t.Fatalf("expected Get(common, wiretap_enabled)=false, got %q", got)
 	}
 }
 

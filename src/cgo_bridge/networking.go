@@ -3,12 +3,13 @@ package cgo_bridge
 // =============================================================================
 // ESSENTIAL PROCESS:
 // CGO networking functions providing capability lookups, endpoint address
-// resolution, and manual server synchronization for polyglot microservices.
+// resolution, and full config snapshots using reference-counted session borrows.
+// Boundary Failure Policy: Returns explicit error on invalid or closing handles.
 //
 // DATA FLOW:
-// 1. Input: Session handle (uintptr), capability keys, or JSON payload strings.
-// 2. Logic: Resolves session and calls underlying facade methods (GetAddress, GetCapability, Sync).
-// 3. Output: Resolved address strings, serialized JSON capability dictionaries, or error codes.
+// 1. Input: Session handle (uintptr) and capability keys.
+// 2. Logic: Acquires session atomically and calls facade address/capability methods.
+// 3. Output: Resolved address strings or serialized JSON capability dictionaries.
 //
 // KEY PARAMETERS:
 // - handle: Safe handle identifier for the active configuration session.
@@ -23,65 +24,56 @@ import "C"
 
 import (
 	"encoding/json"
-	"fmt"
 )
 
-// -------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
 // GetAddress is a Go-native wrapper for DistConf_GetAddress.
 func GetAddress(handle uintptr, capability string) (string, error) {
-	FacadeMu.RLock()
-	defer FacadeMu.RUnlock()
-	session, ok := FacadeStore[handle]
-
-	if !ok || session.Config == nil {
-		return "", fmt.Errorf("invalid handle")
+	session, err := AcquireSession(handle)
+	if err != nil {
+		return "", err
 	}
+	defer ReleaseSession(session)
 
 	return session.Config.GetAddress(sanitizeString(capability))
 }
 
-// -------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
 // GetGRPCAddress is a Go-native wrapper for DistConf_GetGRPCAddress.
 func GetGRPCAddress(handle uintptr, capability string) (string, error) {
-	FacadeMu.RLock()
-	defer FacadeMu.RUnlock()
-	session, ok := FacadeStore[handle]
-
-	if !ok || session.Config == nil {
-		return "", fmt.Errorf("invalid handle")
+	session, err := AcquireSession(handle)
+	if err != nil {
+		return "", err
 	}
+	defer ReleaseSession(session)
 
 	return session.Config.GetGRPCAddress(sanitizeString(capability))
 }
 
-// -------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
 // GetRESTAddress is a Go-native wrapper for DistConf_GetRESTAddress.
 func GetRESTAddress(handle uintptr, capability string) (string, error) {
-	FacadeMu.RLock()
-	defer FacadeMu.RUnlock()
-	session, ok := FacadeStore[handle]
-
-	if !ok || session.Config == nil {
-		return "", fmt.Errorf("invalid handle")
+	session, err := AcquireSession(handle)
+	if err != nil {
+		return "", err
 	}
+	defer ReleaseSession(session)
 
 	return session.Config.GetRESTAddress(sanitizeString(capability))
 }
 
-// -------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
 // GetCapability is a Go-native wrapper for DistConf_GetCapability.
 func GetCapability(handle uintptr, capability string) (string, error) {
-	FacadeMu.RLock()
-	defer FacadeMu.RUnlock()
-	session, ok := FacadeStore[handle]
-
-	if !ok || session.Config == nil {
-		return "", fmt.Errorf("invalid handle")
+	session, err := AcquireSession(handle)
+	if err != nil {
+		return "", err
 	}
+	defer ReleaseSession(session)
 
 	capKey := sanitizeString(capability)
 	var mergedMap map[string]interface{}
@@ -96,22 +88,19 @@ func GetCapability(handle uintptr, capability string) (string, error) {
 	return string(jsonData), nil
 }
 
-// -------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
 
 // GetFullConfig is a Go-native wrapper for DistConf_GetFullConfig.
 func GetFullConfig(handle uintptr) (string, error) {
-	FacadeMu.RLock()
-	defer FacadeMu.RUnlock()
-	session, ok := FacadeStore[handle]
-
-	if !ok || session.Config == nil {
-		return "", fmt.Errorf("invalid handle")
+	session, err := AcquireSession(handle)
+	if err != nil {
+		return "", err
 	}
+	defer ReleaseSession(session)
 
-	// Create a combined map of all config data
 	full := map[string]interface{}{
 		"common":       session.Config.Common,
-		"capabilities": session.Config.Capabilities,
+		"capabilities": session.Config.CapabilitiesSnapshot(),
 		"live":         session.Config.LiveConfig.Load(),
 	}
 

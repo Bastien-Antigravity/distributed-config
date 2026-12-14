@@ -113,12 +113,16 @@ func DistConf_FreeString(ptr *C.char) {
 
 //export DistConf_New
 func DistConf_New(profile *C.char) uintptr {
-	handle := cgo_bridge.New(C.GoString(profile))
-	if handle == 0 {
-		setLastError(C.DISTCONF_ERR_GENERIC, "failed to initialize configuration")
-	} else {
-		setLastError(C.DISTCONF_SUCCESS, "")
+	handle, err := cgo_bridge.NewE(C.GoString(profile))
+	if err != nil || handle == 0 {
+		if err != nil {
+			setLastError(mapErrorCode(err), err.Error())
+		} else {
+			setLastError(C.DISTCONF_ERR_GENERIC, "failed to initialize configuration")
+		}
+		return 0
 	}
+	setLastError(C.DISTCONF_SUCCESS, "")
 	return handle
 }
 
@@ -286,14 +290,12 @@ func DistConf_ShareConfig(handle uintptr, jsonData *C.char) int {
 
 //export DistConf_OnLiveConfUpdate
 func DistConf_OnLiveConfUpdate(handle uintptr, cb C.config_update_cb) {
-	cgo_bridge.FacadeMu.Lock()
-	session, ok := cgo_bridge.FacadeStore[handle]
-	cgo_bridge.FacadeMu.Unlock()
-
-	if !ok || session.Config == nil {
+	session, err := cgo_bridge.AcquireSession(handle)
+	if err != nil {
 		setLastError(C.DISTCONF_ERR_INVALID_HANDLE, "invalid handle")
 		return
 	}
+	defer cgo_bridge.ReleaseSession(session)
 
 	setLastError(C.DISTCONF_SUCCESS, "")
 	session.Config.OnLiveConfUpdate(func(update map[string]map[string]string) {
@@ -310,14 +312,12 @@ func DistConf_OnLiveConfUpdate(handle uintptr, cb C.config_update_cb) {
 
 //export DistConf_OnRegistryUpdate
 func DistConf_OnRegistryUpdate(handle uintptr, cb C.config_update_cb) {
-	cgo_bridge.FacadeMu.Lock()
-	session, ok := cgo_bridge.FacadeStore[handle]
-	cgo_bridge.FacadeMu.Unlock()
-
-	if !ok || session.Config == nil {
+	session, err := cgo_bridge.AcquireSession(handle)
+	if err != nil {
 		setLastError(C.DISTCONF_ERR_INVALID_HANDLE, "invalid handle")
 		return
 	}
+	defer cgo_bridge.ReleaseSession(session)
 
 	setLastError(C.DISTCONF_SUCCESS, "")
 	session.Config.OnRegistryUpdate(func(registry map[string][]string) {
