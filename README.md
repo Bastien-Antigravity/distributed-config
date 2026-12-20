@@ -40,7 +40,7 @@ The library uses a layered approach to build the final configuration:
 ## Features
 
 - **Multi-Profile Strategy**: Built-in support for `production`, `staging`, `test`, and `standalone` environments.
-- **Remote Synchronization**: Automatically fetches and updates configuration from a central server using [safe-socket](https://github.com/Bastien-Antigravity/safe-socket).
+- **Remote Synchronization**: Automatically fetches and updates configuration from a central server using [safe-socket](https://github.com/Bastien-Antigravity/safe-socket). `CloudStrategy.Sync()` returns `core.ErrConfigServerOffline` whenever `config-server` is disconnected, enabling `microservice-toolbox` `ConfigMode` (`REMOTE_REQUIRED` fail-fast vs `REMOTE_OPTIONAL` degraded vs `LOCAL_ONLY`) readiness reporting.
 - **Secrets Management**: Native support for environment variable expansion (e.g., `${TS_PASSWORD}`).
 - **Robust Expansion Engine**: Uses a dedicated Regex-based expansion engine that supports both `${VAR:default}` and `${VAR:-default}` syntax, ensuring reliable fallbacks even when environment variables are missing.
 - **Environment-First Flexibility**: Supports "Pure-Environment" deployments where a local config file is optional. If missing, the system uses `CF_IP`/`CF_PORT` to connect to the central server and hydrate required capabilities.

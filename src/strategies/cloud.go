@@ -201,16 +201,16 @@ func (s *CloudStrategy) Load(cfg *core.Config) error {
 // -----------------------------------------------------------------------------
 
 func (s *CloudStrategy) Sync(cfg *core.Config) error {
+	if s.Client == nil || !s.Client.IsConnected() {
+		return fmt.Errorf("cloud strategy (%s): %w", s.Profile, core.ErrConfigServerOffline)
+	}
 	if s.ReadOnly {
-		cfg.Logger.Info("Cloud (%s): Sync disabled (Read-Only Mode)", s.Profile)
+		cfg.Logger.Info("Cloud (%s): Sync push skipped (Read-Only Mode; server connected)", s.Profile)
 		return nil
 	}
 
-	if s.Client != nil && s.Client.IsConnected() {
-		cfg.Logger.Info("Cloud (%s): Syncing updates to Server...", s.Profile)
-		return s.Client.UpdateConfig(cfg)
-	}
-	return nil
+	cfg.Logger.Info("Cloud (%s): Syncing updates to Server...", s.Profile)
+	return s.Client.UpdateConfig(cfg)
 }
 
 // -----------------------------------------------------------------------------
