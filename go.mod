@@ -4,7 +4,7 @@ go 1.25.8
 
 require (
 	github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261224174116-7d046a801d51
-	github.com/spf13/pflag v1.0.10
+	github.com/spf13/pflag v1.1.0
 	github.com/stretchr/testify v1.11.1
 	google.golang.org/protobuf v1.36.11
 	gopkg.in/yaml.v3 v3.0.1
