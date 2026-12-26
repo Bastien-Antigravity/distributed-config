@@ -1,16 +1,13 @@
 # Architecture: Python SDK
 
-The Python SDK acts as a thin FFI layer over `libdistconf`.
+The Python SDK provides a modular, Bastien-compliant FFI layer over `libdistconf` (`DISTCONF_ABI_VERSION = 1`):
+- `distconf/errors.py`: `DistConfError` exception with `error_code` and raw engine error transparency.
+- `distconf/client.py`: `DistConfig` handle manager, memoized `_LIB_CACHE` (`ADR-002`), and `ctypes` C ABI signatures.
+- `distconf/__init__.py`: Public re-export facade.
 
 ## Design Patterns
 
-- **Handle-based Lifecycle**: The `DistConfig` class manages a `uintptr_t` handle. It ensures `DistConf_Close` is called via the `__del__` destructor (RAII-lite).
-- **ctypes Mapping**: Standard `ctypes` mappings are used for all C exports.
-- **String Management**: The wrapper handles the conversion between Python `str` and Go `c_char_p`. It explicitly calls `DistConf_FreeString` to prevent memory leaks from strings returned by Go.
-
-## Data Flow
-
-1. Python calls `DistConf_New`.
-2. Go Core initializes the configuration session and returns an ID.
-3. Python stores the ID and uses it for all subsequent calls.
-4. Go methods return JSON strings for complex types, which Python parses using `json.loads`.
+- **Static-Immortal Library Memoization (`ADR-002`)**: `_LIB_CACHE` loads and configures each `libdistconf` path exactly once per process and never unloads it.
+- **Deterministic Lifecycle**: `DistConfig` implements context manager (`__enter__`/`__exit__`) plus `__del__` cleanup calling `DistConf_Close`, and exposes `is_valid()` and `abi_version()`.
+- **Exception-Safe String Ownership**: Every Go-allocated `c_void_p` string return is decoded and freed inside a `try/finally` calling `DistConf_FreeString`, preventing memory leaks even on UTF-8 or JSON errors.
+- **Callback Retention**: Active `CFUNCTYPE` closures for `on_live_conf_update` and `on_registry_update` are anchored on the `DistConfig` instance until `close()` so the Python GC cannot collect live C function pointers.

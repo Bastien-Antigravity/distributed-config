@@ -260,14 +260,14 @@ capabilities:
 		configPath := filepath.Join(tempDir, "missing_safe.yaml")
 		cfg := &core.Config{Logger: utils.EnsureSafeLogger(nil)}
 
-		// LoadConfigFromFileSafe should NOT create a file and should NOT return an error
-		err := LoadConfigFromFileSafe(cfg, configPath)
-		if err != nil {
-			t.Errorf("Expected nil error for missing file in safe mode, got: %v", err)
+		// LoadConfigFromFileOptional should NOT create a file and should return (false, nil)
+		loaded, err := LoadConfigFromFileOptional(cfg, configPath)
+		if err != nil || loaded {
+			t.Errorf("Expected (false, nil) for missing optional file, got loaded=%v err=%v", loaded, err)
 		}
 
 		if _, err := os.Stat(configPath); !os.IsNotExist(err) {
-			t.Errorf("Expected file %s to NOT be created in safe mode", configPath)
+			t.Errorf("Expected file %s to NOT be created in optional mode", configPath)
 		}
 	})
 

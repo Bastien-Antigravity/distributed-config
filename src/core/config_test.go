@@ -638,6 +638,48 @@ func BenchmarkConfig_Get(b *testing.B) {
 	}
 }
 
+func BenchmarkConfig_GetVersion(b *testing.B) {
+	cfg := NewDefaultConfig()
+	cfg.SetVersion(42)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = cfg.GetVersion()
+	}
+}
+
+func BenchmarkConfig_GetAddress_OwnAndPeer(b *testing.B) {
+	cfg := NewConfigWithCapabilities(map[string]interface{}{
+		"config_server": map[string]interface{}{
+			"ip":           "0.0.0.0",
+			"port":         "3306",
+			"advertise_ip": "10.0.0.10",
+		},
+		"log_server": map[string]interface{}{
+			"ip":           "0.0.0.0",
+			"port":         "9020",
+			"advertise_ip": "10.0.0.20",
+		},
+	})
+	cfg.Common.Name = "config-server"
+
+	b.Run("OwnCapability", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_, _ = cfg.GetAddress("config_server")
+		}
+	})
+
+	b.Run("PeerCapability", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_, _ = cfg.GetAddress("log_server")
+		}
+	})
+}
+
 func BenchmarkConfig_SetDelta(b *testing.B) {
 	cfg := &Config{}
 	initial := make(map[string]map[string]string, 32)
@@ -650,5 +692,55 @@ func BenchmarkConfig_SetDelta(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		cfg.Set(delta)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestConfig_ApplyLocalSetAndDeleteWithOCC_ConcurrentRace(t *testing.T) {
+	cfg := NewDefaultConfig()
+	if err := cfg.ApplyLocalSetWithOCC(map[string]map[string]string{"sec": {"k": "v0"}}, 0, ErrStaleUpdate); err != nil {
+		t.Fatalf("seed ApplyLocalSetWithOCC failed: %v", err)
+	}
+	if cfg.GetVersion() != 1 {
+		t.Fatalf("expected version 1, got %d", cfg.GetVersion())
+	}
+
+	// Race 16 goroutines all attempting OCC update against expectedVersion == 1:
+	// exactly ONE goroutine must win and advance version to 2; the other 15 must receive ErrStaleUpdate.
+	const contenders = 16
+	var wg sync.WaitGroup
+	var wins int64
+	var conflicts int64
+	var mu sync.Mutex
+	wg.Add(contenders)
+	for i := 0; i < contenders; i++ {
+		go func(id int) {
+			defer wg.Done()
+			err := cfg.ApplyLocalSetWithOCC(map[string]map[string]string{"sec": {"winner": string(rune('A' + id))}}, 1, ErrStaleUpdate)
+			mu.Lock()
+			if err == nil {
+				wins++
+			} else if err == ErrStaleUpdate {
+				conflicts++
+			}
+			mu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+
+	if wins != 1 || conflicts != contenders-1 {
+		t.Fatalf("expected exactly 1 OCC win and %d conflicts, got wins=%d conflicts=%d", contenders-1, wins, conflicts)
+	}
+	if cfg.GetVersion() != 2 {
+		t.Fatalf("expected version 2 after single OCC win, got %d", cfg.GetVersion())
+	}
+
+	// Atomic local delete with matching OCC advances version to 3
+	if err := cfg.ApplyLocalDeleteWithOCC(map[string][]string{"sec": {"k"}}, 2, ErrStaleUpdate); err != nil {
+		t.Fatalf("ApplyLocalDeleteWithOCC(2) failed: %v", err)
+	}
+	if cfg.GetVersion() != 3 || cfg.Get("sec", "k") != "" {
+		t.Fatalf("expected version 3 and deleted sec.k, got ver=%d val=%q", cfg.GetVersion(), cfg.Get("sec", "k"))
 	}
 }

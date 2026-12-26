@@ -23,12 +23,15 @@ Unit tests are co-located with the source code in `_test.go` files and follow **
   - `src/network/protocol_correlation_test.go` verifies `request_id` correlation, delayed ACK rejection, bounded timeouts, epoch changes, and revision gap recovery.
 
 ### Benchmarks
-Run allocation and throughput benchmarks for core RCU reads and delta mutations:
+Run allocation and throughput benchmarks for core RCU reads, capability resolution, delta mutations, and CGO capability serialization:
 ```bash
-go test -bench=. -benchmem ./src/core
+go test -run=^$ -bench='BenchmarkConfig_Get|BenchmarkConfig_GetVersion|BenchmarkConfig_GetAddress|BenchmarkConfig_SetDelta' -benchmem ./src/core
+go test -run=^$ -bench='BenchmarkCGOBridge_GetCapability' -benchmem ./src/cgo_bridge
 ```
-- `BenchmarkConfig_Get`: Verifies zero-allocation hot-path string lookup in `Config.Get(section, key)`.
+- `BenchmarkConfig_Get` & `BenchmarkConfig_GetVersion`: Verify `0 B/op, 0 allocs/op` lock-free hot-path lookups.
+- `BenchmarkConfig_GetAddress_OwnAndPeer`: Verifies `1 allocs/op` capability address resolution (`equalCapSlug` + single-load `getAddr`).
 - `BenchmarkConfig_SetDelta`: Benchmarks RCU copy-on-write delta mutation.
+- `BenchmarkCGOBridge_GetCapability`: Benchmarks single-marshal CGO JSON serialization.
 
 ### Stress Tests
 Stress tests focus on identifying race conditions, particularly in the CGO bridge where Go and C memory interact.
@@ -48,26 +51,24 @@ Each language binding has its own test suite to ensure the C ABI is correctly ma
 
 ## Running Tests
 
-### All Go Tests
-The simplest way to run all Go-based tests is via the Makefile:
+### All Go Tests (Standalone & Race Detection)
+Run the exact standalone CI gate (`GOWORK=off`, `go vet`, `-race`):
 ```bash
-make test
+make verify-standalone
+make verify-abi
 ```
 
-### Specific Package Tests
-To run tests for a specific package with more detail:
+### Zone-2 Drop-In Logger & Cross-Repository Scenarios
+From the workspace root:
 ```bash
-go test -v ./src/core/...
-```
-
-### Race Detection
-Always run tests with the race detector enabled when modifying core logic or the bridge:
-```bash
-go test -race ./src/...
+(cd sandbox-testing/02-Scenarios/go && go test -race -count=1 -v -run 'TestDistributedConfigLoggerDropIn|TestConfig|TestSecretIsolation|TestDynamicPorts')
+./fleet.sh audit --repo distributed-config --full-debloat --unreachable --with-tests
 ```
 
 ### Language Binding Tests
-Each binding has its own requirements (e.g., `pytest` for Python, `cargo test` for Rust). Refer to the `README.md` within each `distconf/` subdirectory for specific instructions.
+- **Python**: `pytest -v distconf/python/tests/test_distconf.py && python3 distconf/python/ffi_validation.py`
+- **Rust**: `LIBDISTCONF_PATH="$PWD/distconf/libdistconf/libdistconf.dylib" cargo test --manifest-path distconf/rust/Cargo.toml --locked`
+- **C++**: `(cd distconf/cpp && make clean && make test && make clean)`
 
 ## Test Data
 Test-specific configuration files are typically located in the same directory as the tests, often named `*.test.yaml`. These are used to provide deterministic inputs for validation logic.

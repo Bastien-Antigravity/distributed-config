@@ -30,19 +30,24 @@ This document provides a quick reference for the project structure, configuratio
     - `cpp/`, `python/`, `rust/`, `vba/`.
 - **`quick-overview/`**: This documentation directory.
 
-## Key Configuration Files
+## Key Configuration & Governance Files
 
-- **`standalone.yaml`**: The primary local configuration file used when running in `Standalone` mode. It defines the "ground truth" for local development.
-- **`go.mod` / `go.sum`**: Go module dependencies.
-- **`Makefile`**: The central orchestration tool for building, testing, and cleaning the project.
-- **`VERSION.txt`**: Tracks the current semantic version of the library.
+- **`ARCHITECTURE.md` / `TESTING.md`**: Root architectural overview and Zone-1/Zone-2 verification playbook.
+- **`standalone.yaml`**: Root symlink to `docker-deployment/modes/local/config/native.yaml` used for local development (all legacy subdirectory `standalone.yaml` symlinks have been removed so Zone-1 CI tests stay 100% standalone).
+- **`go.mod` / `go.sum` / `distconf/rust/Cargo.lock`**: Canonical portable lockfiles (zero local path pollution).
+- **`Makefile`**: Central orchestration tool (`make build`, `make build-lib`, `make verify-standalone`, `make verify-abi`, `make clean`).
+- **`VERSION.txt`**: Single source of truth for the library's semantic version.
 
 ## Developer Quick Start
 
-### Building
-To build all Go binaries and the shared library:
+### Building & Verifying
 ```bash
+# Build all Go binaries and libdistconf
 make build
+
+# Run standalone race-checked tests & ABI/SDK checks
+make verify-standalone
+make verify-abi
 ```
 
 ### Dependency Management

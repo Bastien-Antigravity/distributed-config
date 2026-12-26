@@ -122,8 +122,34 @@ type Config struct {
 	// while keeping Get, GetCapability, ResolveCapability, and GetAddress 100% lock-free.
 	writeMu sync.Mutex `yaml:"-" json:"-"`
 
-	// Internal logger
-	Logger utils.Logger `yaml:"-" json:"-"`
+	// Internal logger: cold-path struct literal compatibility field paired with lock-free atomicLogger.
+	Logger       utils.Logger                 `yaml:"-" json:"-"`
+	atomicLogger atomic.Pointer[utils.Logger] `yaml:"-" json:"-"`
+}
+
+// -----------------------------------------------------------------------------
+
+// SetLogger atomically installs a non-owning canonical Logger for runtime and background goroutines.
+func (c *Config) SetLogger(l utils.Logger) {
+	if c == nil {
+		return
+	}
+	safe := utils.EnsureSafeLogger(l)
+	c.atomicLogger.Store(&safe)
+}
+
+// GetLogger returns the active non-owning Logger lock-free without ever returning nil.
+func (c *Config) GetLogger() utils.Logger {
+	if c == nil {
+		return utils.EnsureSafeLogger(nil)
+	}
+	if ptr := c.atomicLogger.Load(); ptr != nil && *ptr != nil {
+		return *ptr
+	}
+	if c.Logger != nil {
+		return c.Logger
+	}
+	return utils.EnsureSafeLogger(nil)
 }
 
 // -----------------------------------------------------------------------------
@@ -513,65 +539,6 @@ func (c *Config) ApplyCommittedDeletion(deletions map[string][]string, epoch str
 
 // -----------------------------------------------------------------------------
 
-func previewSetFrom(base map[string]map[string]string, updates map[string]map[string]string) map[string]map[string]string {
-	newMap := make(map[string]map[string]string, len(base)+len(updates))
-	for s, kv := range base {
-		newMap[s] = kv
-	}
-
-	for section, kv := range updates {
-		existingSec := newMap[section]
-		clonedSec := make(map[string]string, len(existingSec)+len(kv))
-		for k, v := range existingSec {
-			clonedSec[k] = v
-		}
-		for k, v := range kv {
-			if v == "__DELETED__" {
-				delete(clonedSec, k)
-			} else {
-				clonedSec[k] = v
-			}
-		}
-		if len(clonedSec) == 0 {
-			delete(newMap, section)
-		} else {
-			newMap[section] = clonedSec
-		}
-	}
-
-	return newMap
-}
-
-func deleteFrom(base map[string]map[string]string, deletions map[string][]string) map[string]map[string]string {
-	newMap := make(map[string]map[string]string, len(base))
-	for s, kv := range base {
-		newMap[s] = kv
-	}
-
-	for section, keys := range deletions {
-		if existingSec, ok := newMap[section]; ok {
-			if len(keys) == 0 {
-				delete(newMap, section)
-			} else {
-				clonedSec := make(map[string]string, len(existingSec))
-				for k, v := range existingSec {
-					clonedSec[k] = v
-				}
-				for _, k := range keys {
-					delete(clonedSec, k)
-				}
-				if len(clonedSec) == 0 {
-					delete(newMap, section)
-				} else {
-					newMap[section] = clonedSec
-				}
-			}
-		}
-	}
-
-	return newMap
-}
-
 // PreviewSet calculates the resulting configuration map after applying updates
 // but DOES NOT store it. Uses path-copying to clone only touched sections while
 // structurally sharing untouched immutable sections. Supports "__DELETED__" sentinel values.
@@ -586,6 +553,42 @@ func (c *Config) PreviewSet(updates map[string]map[string]string) *map[string]ma
 
 	newMap := previewSetFrom(c.currentSections(), updates)
 	return &newMap
+}
+
+// ApplyLocalSetWithOCC atomically validates expectedVersion, merges updates, and increments
+// the local runtime revision under a single writeMu acquisition (race-free standalone OCC).
+func (c *Config) ApplyLocalSetWithOCC(updates map[string]map[string]string, expectedVersion uint64, conflictErr error) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	cur := c.currentRuntimeLocked()
+	if expectedVersion > 0 && expectedVersion != cur.Version {
+		return conflictErr
+	}
+	next := cur.Sections
+	if updates != nil {
+		next = previewSetFrom(cur.Sections, updates)
+	}
+	c.storeRuntimeLocked(next, cur.ServerEpoch, cur.Version+1)
+	return nil
+}
+
+// ApplyLocalDeleteWithOCC atomically validates expectedVersion, deletes keys/sections, and
+// increments the local runtime revision under a single writeMu acquisition.
+func (c *Config) ApplyLocalDeleteWithOCC(deletions map[string][]string, expectedVersion uint64, conflictErr error) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	cur := c.currentRuntimeLocked()
+	if expectedVersion > 0 && expectedVersion != cur.Version {
+		return conflictErr
+	}
+	next := cur.Sections
+	if len(deletions) > 0 && cur.Sections != nil {
+		next = deleteFrom(cur.Sections, deletions)
+	}
+	c.storeRuntimeLocked(next, cur.ServerEpoch, cur.Version+1)
+	return nil
 }
 
 // -----------------------------------------------------------------------------

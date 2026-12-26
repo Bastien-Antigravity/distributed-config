@@ -114,7 +114,7 @@ func TestNetworkProtoHandler(t *testing.T) {
 	})
 
 	t.Run("TestOutgoingRequests", func(t *testing.T) {
-		data, err := handler.HandleOutgoing(pb.ConfigMsg_GET_SYNC, nil)
+		data, err := handler.HandleOutgoingWithVersion(pb.ConfigMsg_GET_SYNC, nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -138,7 +138,7 @@ func TestNetworkProtoHandler(t *testing.T) {
 			"OUTGOING": {"STATUS": "OK"},
 		})
 
-		data, err := handler.HandleOutgoing(pb.ConfigMsg_PUT_SYNC, nil) // passing nil defaults to LiveConfig
+		data, err := handler.HandleOutgoingWithVersion(pb.ConfigMsg_PUT_SYNC, nil, 0) // passing nil defaults to LiveConfig
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -22,7 +22,7 @@ package network
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -80,7 +80,7 @@ type requestRouter struct {
 func generateClientPrefix() string {
 	buf := make([]byte, 8)
 	if _, err := rand.Read(buf); err != nil {
-		return fmt.Sprintf("%x", time.Now().UnixNano())
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
 	}
 	return hex.EncodeToString(buf)
 }
@@ -92,7 +92,11 @@ func (r *requestRouter) nextID() string {
 	if prefix == "" {
 		prefix = "req"
 	}
-	return fmt.Sprintf("%s-%d", prefix, r.seq.Add(1))
+	buf := make([]byte, 0, len(prefix)+21)
+	buf = append(buf, prefix...)
+	buf = append(buf, '-')
+	buf = strconv.AppendUint(buf, r.seq.Add(1), 10)
+	return string(buf)
 }
 
 func (r *requestRouter) register(id string, cmd pb.ConfigMsg_Cmd, conn *clientConn) chan requestResult {

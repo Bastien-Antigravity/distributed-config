@@ -41,6 +41,15 @@ type CloudStrategy struct {
 	RequireFile bool   // Fails fast if local YAML file is missing
 }
 
+// NewTestStrategy returns the canonical CloudStrategy configured for the "test" profile.
+func NewTestStrategy() *CloudStrategy {
+	return &CloudStrategy{
+		Profile:     "test",
+		ReadOnly:    false,
+		RequireFile: true,
+	}
+}
+
 // -----------------------------------------------------------------------------
 
 func (s *CloudStrategy) Name() string { return s.Profile }
@@ -48,7 +57,7 @@ func (s *CloudStrategy) Name() string { return s.Profile }
 // -----------------------------------------------------------------------------
 
 func (s *CloudStrategy) Load(cfg *core.Config) error {
-	cfg.Logger.Info("Strategy: Cloud (%s)", s.Profile)
+	cfg.GetLogger().Info("Strategy: Cloud (%s)", s.Profile)
 
 	// 1. Initial File Load (Reads YAML from disk once without extra stat; fails fast when RequireFile is true)
 	fullPath := loader.ResolveConfigPath(s.Profile)
@@ -132,12 +141,12 @@ func (s *CloudStrategy) Load(cfg *core.Config) error {
 			})
 			if _, syncErr := client.GetConfig(); syncErr == nil {
 				serverHydrated = true
-				cfg.Logger.Info("Cloud (%s): Loaded configuration from Server", s.Profile)
+				cfg.GetLogger().Info("Cloud (%s): Loaded configuration from Server", s.Profile)
 			} else {
-				cfg.Logger.Warning("Cloud (%s): Failed to load configuration from Server: %v", s.Profile, syncErr)
+				cfg.GetLogger().Warning("Cloud (%s): Failed to load configuration from Server: %v", s.Profile, syncErr)
 			}
 		} else if s.Profile != "test" {
-			cfg.Logger.Warning("Cloud (%s): Could not connect to Config Server at %s (%v); scheduling background Watch() recovery", s.Profile, addr, err)
+			cfg.GetLogger().Warning("Cloud (%s): Could not connect to Config Server at %s (%v); scheduling background Watch() recovery", s.Profile, addr, err)
 			s.Client = network.NewDisconnectedClient(addr, cfg)
 			s.Client.Handler.SetOnSyncApplied(func() {
 				hydrateCapabilitiesFromLiveConfig(cfg, seedCaps)
@@ -145,10 +154,10 @@ func (s *CloudStrategy) Load(cfg *core.Config) error {
 				syncCapabilitiesToLiveConfig(cfg)
 			})
 		} else {
-			cfg.Logger.Warning("Cloud (%s): Could not connect to Config Server at %s: %v", s.Profile, addr, err)
+			cfg.GetLogger().Warning("Cloud (%s): Could not connect to Config Server at %s: %v", s.Profile, addr, err)
 		}
 	} else {
-		cfg.Logger.Error("Cloud (%s): Required capability 'config_server' is missing!", s.Profile)
+		cfg.GetLogger().Error("Cloud (%s): Required capability 'config_server' is missing!", s.Profile)
 	}
 
 	// 4. In-Memory File Override (File Wins when an explicit profile YAML exists)
@@ -205,11 +214,11 @@ func (s *CloudStrategy) Sync(cfg *core.Config) error {
 		return fmt.Errorf("cloud strategy (%s): %w", s.Profile, core.ErrConfigServerOffline)
 	}
 	if s.ReadOnly {
-		cfg.Logger.Info("Cloud (%s): Sync push skipped (Read-Only Mode; server connected)", s.Profile)
+		cfg.GetLogger().Info("Cloud (%s): Sync push skipped (Read-Only Mode; server connected)", s.Profile)
 		return nil
 	}
 
-	cfg.Logger.Info("Cloud (%s): Syncing updates to Server...", s.Profile)
+	cfg.GetLogger().Info("Cloud (%s): Syncing updates to Server...", s.Profile)
 	return s.Client.UpdateConfig(cfg)
 }
 
@@ -247,7 +256,7 @@ func (s *CloudStrategy) SetWithOutcome(cfg *core.Config, updates map[string]map[
 		return core.WriteRejected, fmt.Errorf("cloud strategy (%s): %w", s.Profile, core.ErrConfigServerOffline)
 	}
 
-	cfg.Logger.Info("Cloud (%s): Pushing authoritative update request (expected version: %d)...", s.Profile, expectedVersion)
+	cfg.GetLogger().Info("Cloud (%s): Pushing authoritative update request (expected version: %d)...", s.Profile, expectedVersion)
 	ackVer, epoch, err := s.Client.UpdateConfigMapWithOCCMeta(updates, expectedVersion)
 	if err != nil {
 		return core.WriteRejected, fmt.Errorf("cloud strategy (%s): server rejected update: %w", s.Profile, err)
@@ -287,7 +296,7 @@ func (s *CloudStrategy) DeleteKeysWithOutcome(cfg *core.Config, deletions map[st
 		return core.WriteRejected, fmt.Errorf("cloud strategy (%s): %w", s.Profile, core.ErrConfigServerOffline)
 	}
 
-	cfg.Logger.Info("Cloud (%s): Pushing OCC key deletions to Server (expected version: %d)...", s.Profile, expectedVersion)
+	cfg.GetLogger().Info("Cloud (%s): Pushing OCC key deletions to Server (expected version: %d)...", s.Profile, expectedVersion)
 	ackVer, epoch, err := s.Client.DeleteKeysWithOCCMeta(deletions, expectedVersion)
 	if err != nil {
 		return core.WriteRejected, err

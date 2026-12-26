@@ -22,15 +22,27 @@ import "C"
 
 // -----------------------------------------------------------------------------
 
-// Get is a Go-native wrapper for DistConf_Get, using string types for cross-package compatibility.
-func Get(handle uintptr, section, key string) string {
+// GetChecked returns the configuration value alongside explicit handle validity and presence status.
+func GetChecked(handle uintptr, section, key string) (string, bool, error) {
 	session, err := AcquireSession(handle)
 	if err != nil {
-		return ""
+		return "", false, err
 	}
 	defer ReleaseSession(session)
 
-	return session.Config.Get(sanitizeString(section), sanitizeString(key))
+	val := session.Config.Get(sanitizeString(section), sanitizeString(key))
+	return val, val != "", nil
+}
+
+// -----------------------------------------------------------------------------
+
+// Get is a Go-native wrapper for DistConf_Get, using string types for cross-package compatibility.
+func Get(handle uintptr, section, key string) string {
+	val, _, err := GetChecked(handle, section, key)
+	if err != nil {
+		return ""
+	}
+	return val
 }
 
 // -----------------------------------------------------------------------------

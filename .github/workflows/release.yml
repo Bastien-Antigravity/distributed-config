@@ -1,5 +1,5 @@
 # [FLEET-ARCHITECT] Fleet Polyglot Release
-# Sync-ID: 2026-05-11-GLOBAL-001
+# Sync-ID: 2026-12-26-GLOBAL-003
 name: Fleet Release
 
 on:
@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify Tag & Version Parity
+      - name: Verify Tag & Polyglot Version Parity
         shell: bash
         run: |
           if [ ! -f VERSION.txt ]; then
@@ -38,44 +38,37 @@ jobs:
             echo "ERROR: Release tag '${GITHUB_REF_NAME}' does not match VERSION.txt ('${VERSION}', expected '${EXPECTED_TAG}')" >&2
             exit 1
           fi
+          if ! grep -Eq "^version[[:space:]]*=[[:space:]]*\"${VERSION}\"" distconf/python/pyproject.toml; then
+            echo "ERROR: distconf/python/pyproject.toml version does not match VERSION.txt (${VERSION})" >&2
+            exit 1
+          fi
+          if ! grep -Eq "^version[[:space:]]*=[[:space:]]*\"${VERSION}\"" distconf/rust/Cargo.toml; then
+            echo "ERROR: distconf/rust/Cargo.toml version does not match VERSION.txt (${VERSION})" >&2
+            exit 1
+          fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "Release version verified: $VERSION (tag: $GITHUB_REF_NAME)"
+          echo "Release version verified across VERSION.txt, Python, and Rust: $VERSION (tag: $GITHUB_REF_NAME)"
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25'
+          go-version: '1.25.8'
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Resolve Sibling Dependencies
+      - name: Configure Private Go Module Access
         shell: bash
+        env:
+          AUTH_TOKEN: ${{ secrets.FLEET_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
-          if [ -f "go.mod" ]; then
-            dropped_replace=false
-            while IFS= read -r line; do
-              target=$(echo "$line" | awk '{print $NF}')
-              mod=$(echo "$line" | awk '{print $1}')
-              repo_dir=$(basename "$target")
-              if [ ! -d "$target" ]; then
-                echo "Cloning missing sibling dependency: $repo_dir into $target..."
-                git clone --depth 1 "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/Bastien-Antigravity/$repo_dir.git" "$target" 2>/dev/null || true
-              fi
-              if [ ! -d "$target" ]; then
-                echo "Target $target still missing, dropping replace directive for $mod"
-                go mod edit -dropreplace "$mod"
-                dropped_replace=true
-              fi
-            done < <(grep -E '=> \.\./' go.mod || true)
-            if [ "$dropped_replace" = true ]; then
-              GOWORK=off go mod tidy
-            fi
-          fi
+          git config --global url."https://x-access-token:${AUTH_TOKEN}@github.com/Bastien-Antigravity/".insteadOf "https://github.com/Bastien-Antigravity/"
+          GOWORK=off go mod download
+          GOWORK=off go mod verify
 
-      - name: Build Shared Libraries
+      - name: Build Shared Libraries & Verify C ABI v1
         shell: bash
         run: |
           case "${{ runner.os }}" in
@@ -86,10 +79,12 @@ jobs:
           mkdir -p distconf/libdistconf
           GOWORK=off go build -buildmode=c-shared -o "distconf/libdistconf/libdistconf.${LIB_EXT}" ./cmd/libdistconf
           if [ "${{ runner.os }}" = "macOS" ]; then
-            install_name_tool -id @rpath/libdistconf.dylib distconf/libdistconf/libdistconf.dylib 2>/dev/null || true
+            install_name_tool -id @rpath/libdistconf.dylib distconf/libdistconf/libdistconf.dylib
           fi
           test -f "distconf/libdistconf/libdistconf.${LIB_EXT}"
           test -f "distconf/libdistconf/libdistconf.h"
+          grep -q "DISTCONF_ABI_VERSION 1" distconf/libdistconf/libdistconf.h
+          grep -q "DistConf_GetABIVersion" distconf/libdistconf/libdistconf.h
           GOWORK=off go build ./...
 
       - name: Package Python SDK
@@ -100,28 +95,20 @@ jobs:
             Windows) LIB_EXT="dll" ;;
             *)       LIB_EXT="so" ;;
           esac
-          PYTHON_DIRS=$(find . -maxdepth 3 \( -name "pyproject.toml" -o -name "setup.py" \) -not -path "*/.*" -exec dirname {} \; | sort -u)
-          if [ -z "$PYTHON_DIRS" ]; then
-            echo "ERROR: No Python packages found!" >&2
-            exit 1
-          fi
           cp -f "distconf/libdistconf/libdistconf.${LIB_EXT}" distconf/python/distconf/
-          cp -f distconf/libdistconf/*.h distconf/python/distconf/
+          cp -f distconf/libdistconf/libdistconf.h distconf/python/distconf/
           PLAT_TAG=$(python -c "import sysconfig; print(sysconfig.get_platform().replace('-', '_').replace('.', '_'))")
-          for dir in $PYTHON_DIRS; do
-            echo "--- Packaging Python SDK in $dir (platform: $PLAT_TAG) ---"
-            cd "$dir"
-            python -m pip install --upgrade pip build setuptools wheel
-            python -m build --wheel -C--build-option="--plat-name=${PLAT_TAG}"
-            cd - > /dev/null
-          done
+          cd distconf/python
+          python -m pip install --upgrade pip build setuptools wheel
+          python -m build --wheel -C--build-option="--plat-name=${PLAT_TAG}"
 
-      - name: Run Unit & Import Smoke Tests
+      - name: Run Unit & Polyglot Smoke Tests
         shell: bash
         run: |
-          GOWORK=off go test ./src/core ./src/loader ./src/secret ./src/strategies ./src/utils
+          GOWORK=off go test -count=1 ./...
+          cargo check --manifest-path distconf/rust/Cargo.toml --all-targets --locked
           python -m pip install --force-reinstall distconf/python/dist/*.whl
-          python -c "from distconf import DistConfig; print('distconf import smoke OK')"
+          python -c "from distconf import DISTCONF_ABI_VERSION, DistConfig; assert DISTCONF_ABI_VERSION == 1; print('distconf import smoke OK')"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -132,7 +119,7 @@ jobs:
             distconf/libdistconf/*.so
             distconf/libdistconf/*.dll
             distconf/libdistconf/*.dylib
-            distconf/libdistconf/*.h
+            distconf/libdistconf/libdistconf.h
 
   release:
     name: Create GitHub Release

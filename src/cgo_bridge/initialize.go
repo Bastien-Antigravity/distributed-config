@@ -129,7 +129,14 @@ func ReleaseSession(session *ConfigSession) {
 // syncConfigEnvFromC propagates live C-level environment overrides (set via C++ setenv or Rust
 // std::env::set_var after c-shared runtime initialization) into Go's os.Getenv snapshot.
 func syncConfigEnvFromC() {
-	for _, key := range []string{"CONFIG_PATH", "SHARED_CONFIG_PATH"} {
+	for _, key := range []string{
+		"CONFIG_PATH",
+		"SHARED_CONFIG_PATH",
+		"BASTIEN_PRIVATE_KEY_PATH",
+		"BASTIEN_KEYS_DIR",
+		"BASTIEN_PUBLIC_KEYS_DIR",
+		"NAME",
+	} {
 		cKey := C.CString(key)
 		cVal := C.getenv(cKey)
 		C.free(unsafe.Pointer(cKey))
@@ -158,9 +165,24 @@ func NewE(profile string) (uintptr, error) {
 	}
 
 	FacadeMu.Lock()
+	if FacadeId == 0 {
+		FacadeId = 1
+	}
+	for {
+		if _, exists := FacadeStore[FacadeId]; !exists {
+			break
+		}
+		FacadeId++
+		if FacadeId == 0 {
+			FacadeId = 1
+		}
+	}
 	id := FacadeId
 	FacadeStore[id] = newConfigSession(cfg)
 	FacadeId++
+	if FacadeId == 0 {
+		FacadeId = 1
+	}
 	FacadeMu.Unlock()
 	return id, nil
 }

@@ -40,7 +40,10 @@ import (
 // -----------------------------------------------------------------------------
 
 // DefaultRequestTimeout bounds RPC waits on convenience methods without an explicit context.
-const DefaultRequestTimeout = core.DefaultRequestTimeout
+const (
+	DefaultRequestTimeout = core.DefaultRequestTimeout
+	reconnectWarnInterval = 30 * time.Second
+)
 
 // Client provides a multiplexed, single-reader interface to config-server.
 type Client struct {
@@ -51,14 +54,16 @@ type Client struct {
 	RequestTimeout time.Duration
 
 	// Lifecycle & Reconnect Supervision
-	mu              sync.RWMutex
-	quit            chan struct{}
-	closeOnce       sync.Once
-	backoff         *Backoff
-	watching        atomic.Bool
-	refreshInFlight atomic.Bool
-	reconnectCh     chan struct{}
-	wg              sync.WaitGroup
+	mu                  sync.RWMutex
+	quit                chan struct{}
+	closeOnce           sync.Once
+	backoff             *Backoff
+	watching            atomic.Bool
+	refreshInFlight     atomic.Bool
+	wasConnected        atomic.Bool
+	lastReconnectWarnNs atomic.Int64
+	reconnectCh         chan struct{}
+	wg                  sync.WaitGroup
 
 	// Multiplexed RPC Request/Response Correlation
 	router requestRouter
@@ -94,8 +99,8 @@ func NewDisconnectedClient(addr string, config *core.Config) *Client {
 	}
 
 	h.SetOnGapDetected(func(expected, received uint64) {
-		if config != nil && config.Logger != nil {
-			config.Logger.Warning("Client: Sequence gap or epoch mismatch detected (expected %d, got %d). Triggering FullRefresh...", expected, received)
+		if config != nil {
+			config.GetLogger().Warning("Client: Sequence gap or epoch mismatch detected (expected %d, got %d). Triggering FullRefresh...", expected, received)
 		}
 		if !c.refreshInFlight.CompareAndSwap(false, true) {
 			return
@@ -166,19 +171,16 @@ func (c *Client) connect() error {
 	}
 
 	profile := fmt.Sprintf("auto-hello:%s", identity)
-
-	publicIP := c.Handler.parentConfig.Common.PublicIP
-	if publicIP == "" {
-		publicIP = "127.0.0.1"
-	}
+	publicIP := strings.TrimSpace(c.Handler.parentConfig.Common.PublicIP)
 
 	sockCfg := safesocket_models.NewHybridSocketConfig(profile, "client", publicIP, safesocket_models.IsDockerRuntime())
 	sockCfg.CertFile, sockCfg.KeyFile, sockCfg.CAFile, sockCfg.TLSMode = extractLocalTLSForClient(c.Handler.parentConfig, identity)
+	sockCfg.Logger = configLoggerProxy{cfg: c.Handler.parentConfig}
 
 	client, err := safesocket.CreateWithConfig(profile, c.addr, sockCfg, "client", false)
 	if err != nil {
-		if c.Handler.parentConfig != nil && c.Handler.parentConfig.Logger != nil {
-			c.Handler.parentConfig.Logger.Error("Client: Failed to create socket to %s (using safe-socket): %v", c.addr, err)
+		if c.Handler.parentConfig != nil {
+			c.Handler.parentConfig.GetLogger().Error("Client: Failed to create socket to %s (using safe-socket): %v", c.addr, err)
 		}
 		return err
 	}
@@ -213,6 +215,12 @@ func (c *Client) connect() error {
 		c.router.failForConn(oldConn, errors.New("connection replaced"))
 	}
 
+	c.wasConnected.Store(true)
+	c.lastReconnectWarnNs.Store(0)
+	if c.Handler.parentConfig != nil {
+		c.Handler.parentConfig.GetLogger().Logon("Client: Connected to config-server at %s (profile=%s)", c.addr, profile)
+	}
+
 	go c.readLoop(newConn)
 	return nil
 }
@@ -225,6 +233,17 @@ func (c *Client) readLoop(conn *clientConn) {
 		_ = conn.close()
 		c.detachConn(conn)
 		c.router.failForConn(conn, fmt.Errorf("connection to %s closed", c.addr))
+		shuttingDown := false
+		if c.quit != nil {
+			select {
+			case <-c.quit:
+				shuttingDown = true
+			default:
+			}
+		}
+		if !shuttingDown && c.wasConnected.Swap(false) && c.Handler != nil && c.Handler.parentConfig != nil {
+			c.Handler.parentConfig.GetLogger().Logout("Client: Disconnected from config-server at %s", c.addr)
+		}
 		c.signalReconnect()
 	}()
 
@@ -386,8 +405,15 @@ func (c *Client) Watch() {
 			}
 
 			delay := c.backoff.GetDelay(attempt)
-			if c.Handler != nil && c.Handler.parentConfig != nil && c.Handler.parentConfig.Logger != nil {
-				c.Handler.parentConfig.Logger.Info("Client: Connection lost. Retrying in %v...", delay)
+			if c.Handler != nil && c.Handler.parentConfig != nil {
+				nowNs := time.Now().UnixNano()
+				lastWarn := c.lastReconnectWarnNs.Load()
+				if attempt == 0 || lastWarn == 0 || nowNs-lastWarn >= int64(reconnectWarnInterval) {
+					c.lastReconnectWarnNs.Store(nowNs)
+					c.Handler.parentConfig.GetLogger().Warning("Client: Config server at %s unreachable (attempt %d, retrying in %v)...", c.addr, attempt+1, delay)
+				} else {
+					c.Handler.parentConfig.GetLogger().Debug("Client: Config server at %s still unreachable (attempt %d, retrying in %v)", c.addr, attempt+1, delay)
+				}
 			}
 			select {
 			case <-time.After(delay):
@@ -396,16 +422,13 @@ func (c *Client) Watch() {
 			}
 
 			if err := c.connect(); err == nil {
-				if c.Handler != nil && c.Handler.parentConfig != nil && c.Handler.parentConfig.Logger != nil {
-					c.Handler.parentConfig.Logger.Info("Client: Reconnected to %s", c.addr)
-				}
 				attempt = 0
 
 				syncCtx, cancel := context.WithTimeout(context.Background(), c.effectiveTimeout())
 				_, syncErr := c.GetConfigContext(syncCtx)
 				cancel()
-				if syncErr != nil && c.Handler != nil && c.Handler.parentConfig != nil && c.Handler.parentConfig.Logger != nil {
-					c.Handler.parentConfig.Logger.Warning("Client: Post-reconnect GET_SYNC failed: %v", syncErr)
+				if syncErr != nil && c.Handler != nil && c.Handler.parentConfig != nil {
+					c.Handler.parentConfig.GetLogger().Warning("Client: Post-reconnect GET_SYNC failed: %v", syncErr)
 				}
 			} else {
 				attempt++

@@ -46,17 +46,19 @@ The library uses a layered approach to build the final configuration:
 - **Environment-First Flexibility**: Supports "Pure-Environment" deployments where a local config file is optional. If missing, the system uses `CF_IP`/`CF_PORT` to connect to the central server and hydrate required capabilities.
 - **Fail-Safe & Strict**: Enforces `ValidateMandatoryServices()` (`log_server`, `config_server`) and `ValidateUniquePorts()` (failing fast on colliding `(IP, Port)` across TCP/gRPC/REST, including `localhost == 127.0.0.1` and `0.0.0.0`/`::` wildcards, both pre-network and post-hydration).
 - **Live Updates, Explicit Write Outcomes & In-Memory `ACK` Semantics**: Supports dynamic configuration updates via callbacks. Calling `Set()`, `SetSingle()`, `SetWithOutcome(updates, expectedVersion)`, or `DeleteKeysWithOutcome(deletions, expectedVersion)` sends mutations to `config-server` and returns an explicit `WriteOutcome` (`WriteCommitted`, `WriteRejected`, or `WriteLocalOnly` — there is no offline write queue). Server `ACK` (`WriteCommitted`) confirms an **in-memory server commit** (disk persistence on `config-server` is debounced asynchronously every 1s). Offline distributed writes return `(WriteRejected, ErrConfigServerOffline)` without mutating local runtime state; intentional process-local overrides use `SetLocalOnly(updates)` (`WriteLocalOnly`).
-- **Lock-Free Atomic Reads (RCU)**: Uses atomic pointer snapshots (`RuntimeSnapshot`, `LiveConfig`, and lock-free CAS `capabilities`) paired with a writer mutex (`writeMu`) serializing runtime mutations (`Set`, `Delete`, `ReplaceLive`, `ReplaceRemoteSnapshot`, `ApplyRemoteDelta`). All read paths (`Get`, `GetVersion`, `ResolveCapability`, `GetCapability`, `GetAddress`, `GetGRPCAddress`, `GetRESTAddress`, `CapabilitiesSnapshot`) are **lock-free**; `Get(section, key)` is zero-allocation on the lookup path (verified by `BenchmarkConfig_Get` in `src/core/config_test.go`), while `GetCapability` allocates merged maps/JSON buffers for typed unmarshaling and `GetAddress` formats `host:port` via `net.JoinHostPort`. Dynamic capabilities added via `LiveConfig` resolve addresses seamlessly.
-- **Polyglot Ecosystem (v0.0.1)**: Native support for **Python, Rust, C/C++, and VBA** via a centralized CGO-based shared library (`libdistconf`). Achieve 100% architectural parity across your entire microservice fleet with raw error transparency.
+- **Lock-Free Atomic Reads (RCU)**: Uses atomic pointer snapshots (`RuntimeSnapshot`, `LiveConfig`, lock-free CAS `capabilities`, and lock-free `atomicLogger`) paired with a writer mutex (`writeMu`) serializing runtime mutations (`Set`, `Delete`, `ReplaceLive`, `ApplyLocalSetWithOCC`, `ApplyLocalDeleteWithOCC`, `ReplaceRemoteSnapshot`, `ApplyRemoteDelta`). All read paths (`Get`, `GetVersion`, `GetLogger`, `ResolveCapability`, `GetCapability`, `GetAddress`, `GetGRPCAddress`, `GetRESTAddress`, `CapabilitiesSnapshot`) are **lock-free**; `Get(section, key)` and `GetVersion()` are zero-allocation (`0 B/op, 0 allocs/op`, verified by `BenchmarkConfig_Get` / `BenchmarkConfig_GetVersion` in `src/core/config_test.go`), while `GetAddress` uses zero-alloc `equalCapSlug` (`1 allocs/op` for `net.JoinHostPort`) and `GetCapability` allocates merged maps/JSON buffers for typed unmarshaling. Dynamic capabilities added via `LiveConfig` resolve addresses seamlessly.
+- **Canonical 11-Level Non-Owning Drop-In Logger**: Exposes `distributed_config.Logger` (`Debug`, `Stream`, `Info`, `Logon`, `Logout`, `Trade`, `Schedule`, `Report`, `Warning`, `Error`, `Critical`, zero `Close()` ownership), `NewEWithLogger(profile, logger)`, and lock-free `SetLogger(logger)` / `GetLogger()`, propagating live logs down to underlying `safe-socket` transports via `configLoggerProxy` and throttling offline reconnect warnings to 30s (`FEAT-014`).
+- **Polyglot Ecosystem (C ABI v1)**: Native support for **Python, Rust (`libloading 0.9` with cached symbols), C/C++, and VBA** via a centralized CGO-based shared library (`libdistconf`, `DISTCONF_ABI_VERSION = 1`). Achieve 100% architectural parity across your entire microservice fleet with raw error transparency and refcounted session draining.
  
 ## 🛡️ Feature Specs & Governance (BDD)
-The behavior of this microservice is governed by strict specifications in the **Obsidian Brain** (`02-Business-BDD/02-Behavior-Specs/distributed-config/`):
+The behavior of this microservice is governed by strict specifications in the **Obsidian Brain** (`02-Business-BDD/02-Behavior-Specs/distributed-config/`) and architecture records (`03-Tech-Stack/02-Project-Architecture/ADRs/`):
 - **Core Strategy**: [FEAT-001: Configuration Discovery](../obsidian-brain/02-Business-BDD/02-Behavior-Specs/distributed-config/FEAT-001-Configuration-Discovery.md), [FEAT-002: Environment Expansion](../obsidian-brain/02-Business-BDD/02-Behavior-Specs/distributed-config/FEAT-002-Environment-Expansion.md), [FEAT-003: Multi-Profile Strategies](../obsidian-brain/02-Business-BDD/02-Behavior-Specs/distributed-config/FEAT-003-Multi-Profile-Strategies.md)
-- **Live Sync & Precedence**: [FEAT-004: Live Sync](../obsidian-brain/02-Business-BDD/02-Behavior-Specs/distributed-config/FEAT-004-Live-Configuration-Sync.md), [FEAT-005: Configuration Precedence](../obsidian-brain/02-Business-BDD/02-Behavior-Specs/distributed-config/FEAT-005-Configuration-Precedence.md)
+- **Live Sync, OCC & Precedence**: [FEAT-004: Live Sync](../obsidian-brain/02-Business-BDD/02-Behavior-Specs/distributed-config/FEAT-004-Live-Configuration-Sync.md), [FEAT-005: Configuration Precedence](../obsidian-brain/02-Business-BDD/02-Behavior-Specs/distributed-config/FEAT-005-Configuration-Precedence.md), [FEAT-013: Epoch-Aware OCC & 3-State Write Outcomes](../obsidian-brain/02-Business-BDD/02-Behavior-Specs/distributed-config/FEAT-013-Epoch-Aware-OCC-And-Three-State-Write-Outcomes.md)
 - **Security**: [FEAT-006: Secret Decryption](../obsidian-brain/02-Business-BDD/02-Behavior-Specs/distributed-config/FEAT-006-Secret-Decryption.md)
 - **Polyglot & FFI**: [FEAT-007: CGO FFI Bridge](../obsidian-brain/02-Business-BDD/02-Behavior-Specs/distributed-config/FEAT-007-CGO-FFI-Bridge.md), [FEAT-011: Memory Space Unification](../obsidian-brain/02-Business-BDD/02-Behavior-Specs/distributed-config/FEAT-011-Memory-Space-Unification.md), [FEAT-012: Handle Safety](../obsidian-brain/02-Business-BDD/02-Behavior-Specs/distributed-config/FEAT-012-Handle-Safety.md)
-- **Resilience & Validation**: [FEAT-008: Resilience Backoff](../obsidian-brain/02-Business-BDD/02-Behavior-Specs/distributed-config/FEAT-008-Resilience-Backoff.md), [FEAT-009: Mandatory Service Validation](../obsidian-brain/02-Business-BDD/02-Behavior-Specs/distributed-config/FEAT-009-Mandatory-Service-Validation.md)
+- **Resilience, Logging & Validation**: [FEAT-008: Resilience Backoff](../obsidian-brain/02-Business-BDD/02-Behavior-Specs/distributed-config/FEAT-008-Resilience-Backoff.md), [FEAT-009: Mandatory Service Validation](../obsidian-brain/02-Business-BDD/02-Behavior-Specs/distributed-config/FEAT-009-Mandatory-Service-Validation.md), [FEAT-014: Drop-In Logger Propagation & Reconnect Observability](../obsidian-brain/02-Business-BDD/02-Behavior-Specs/distributed-config/FEAT-014-Drop-In-Logger-Propagation-And-Reconnect-Observability.md)
 - **Advanced Injection**: [FEAT-010: Shared Config Injection](../obsidian-brain/02-Business-BDD/02-Behavior-Specs/distributed-config/FEAT-010-Shared-Config-Injection.md)
+- **Architecture & Testing**: [ARCHITECTURE.md](./ARCHITECTURE.md), [TESTING.md](./TESTING.md), [ADR-005](../obsidian-brain/03-Tech-Stack/02-Project-Architecture/ADRs/ADR-005-Distributed-Config-Atomic-RCU-Epoch-OCC-Scoped-Keys-And-Cached-FFI.md)
 
 ## Installation
 
@@ -146,10 +148,10 @@ func main() {
 
 | Profile      | Description |
 |---|---|
-| **standalone** | Loads from local YAML file only. Enforces `ValidateUniquePorts()`. No network connection. |
-| **test**       | Delegates to `CloudStrategy` (`Profile: "test"`, `RequireFile: true`). Connects to `config-server` (`GET_SYNC` & `Watch()`), enforces `CheckTestIPs` when `CHECK_TEST_IPS=true`, and enforces `ValidateUniquePorts()` with zero hardcoded fallback ports/IPs. |
-| **staging**    | `CloudStrategy` (`ReadOnly: true`, `RequireFile: true`). Fetches initial state and watches updates (`GET_SYNC` & `Watch()`), disables outbound `Sync()`, and rejects `SetWithOutcome`/`SetWithOCC`/`DeleteKeysWithOutcome` (`WriteRejected`); legacy `Set()` mutates locally only. |
-| **production** | `CloudStrategy` (Full Sync). Enforces `CheckProductionIPs` (no `127.0.0.2` outside `DOCKER_ENV=true`), `ValidateMandatoryServices()`, and `ValidateUniquePorts()`. If `config-server` is temporarily unreachable at boot and a valid local/env seed satisfies mandatory services, boots with a `WARNING` and runs background `Watch()` self-healing. |
+| **standalone** | Loads from local YAML file only. Enforces `ValidateUniquePorts()`. Atomic standalone OCC via `ApplyLocalSetWithOCC`/`ApplyLocalDeleteWithOCC`. No network connection. |
+| **test**       | `NewTestStrategy()` (`CloudStrategy` with `Profile: "test"`, `RequireFile: true`). Connects to `config-server` (`GET_SYNC` & `Watch()`), enforces `CheckTestIPs` when `CHECK_TEST_IPS=true`, and enforces `ValidateUniquePorts()` with zero hardcoded fallback ports/IPs. |
+| **staging**    | `CloudStrategy` (`ReadOnly: true`, `RequireFile: false` — Environment-First parity with `production`). Optional local YAML; connects to `config-server` (`GET_SYNC` & `Watch()`), disables outbound `Sync()`, and rejects `SetWithOutcome`/`SetWithOCC`/`DeleteKeysWithOutcome` (`WriteRejected`); legacy `Set()` mutates locally only. |
+| **production** | `CloudStrategy` (`ReadOnly: false`, `RequireFile: false`). Enforces `CheckProductionIPs` (no `127.0.0.2` outside `DOCKER_ENV=true`), `ValidateMandatoryServices()`, and `ValidateUniquePorts()`. If `config-server` is temporarily unreachable at boot and a valid local/env seed satisfies mandatory services, boots with a `WARNING` and runs background `Watch()` self-healing. |
 
 ## Secrets
 
@@ -192,7 +194,8 @@ The unified **`config-tool`** is provided in the `cmd/` directory:
 
 The `distributed-config` core is exposed via a stable C ABI. 
 
-### **Key Bridge API:** 
+### **Key Bridge API (`DISTCONF_ABI_VERSION = 1`):** 
+- `DistConf_GetABIVersion()`: Return the compile-time C ABI version (`1`).
 - `DistConf_New(profile)`: Initialize a new session via `NewE` (returns `0` and populates `DistConf_GetLastError()` on failure).
 - `DistConf_Close(handle)`: Remove handle, cancel active network operations, and drain in-flight session callers.
 - `DistConf_IsValid(handle)`: Check whether an opaque handle references an active session.
@@ -217,7 +220,8 @@ For high-level usage, refer to the **`distconf/`** directory or the **`microserv
 
 ## Testing
 
-Run the full test suite (including the new RSA round-trip tests):
+Run the full standalone race-checked test suite and ABI verification (see [TESTING.md](./TESTING.md) for benchmarks, polyglot SDK suites, and Zone-2 scenarios):
 ```bash
-go test -v ./...
+make verify-standalone
+make verify-abi
 ```

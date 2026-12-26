@@ -14,10 +14,11 @@ The following table maps the C ABI exports to their original Go counterparts in 
 
 | C ABI Function | Go Equivalent | Description |
 | :--- | :--- | :--- |
-| `DistConf_New(profile)` | `distributed_config.New(profile)` | Initializes a new configuration session. |
-| `DistConf_Close(handle)` | N/A (GC managed) | Releases resources for a specific session. |
-| `DistConf_Get(handle, sec, key)` | `cfg.Get(sec, key)` | Retrieves a configuration value. |
-| `DistConf_Set(handle, sec, key, val)` | `cfg.Set(sec, key, val)` | Updates a local value (triggers callbacks). |
+| `DistConf_GetABIVersion()` | `DISTCONF_ABI_VERSION` (`1`) | Returns the compile-time C ABI version (`1`). |
+| `DistConf_New(profile)` | `distributed_config.NewE(profile)` | Initializes a new configuration session (returns `0` + sets last error on failure). |
+| `DistConf_Close(handle)` | `cfg.Close()` | Cancels network operations, drains active callers/callbacks, and releases the session handle. |
+| `DistConf_Get(handle, sec, key)` | `cfg.Get(sec, key)` | Retrieves a live configuration value (distinguishes `INVALID_HANDLE` vs `KEY_NOT_FOUND`). |
+| `DistConf_Set(handle, sec, key, val)` | `cfg.SetSingle(sec, key, val)` | Strategy-aware write (`PUT_SYNC` in `production`/`test`; local in `standalone`/`staging`). |
 | `DistConf_Sync(handle)` | `cfg.Sync()` | Triggers manual synchronization with server. |
 | `DistConf_OnLiveConfUpdate(h, cb)` | `cfg.OnLiveConfUpdate(f)` | Registers a dynamic update listener. |
 | `DistConf_OnRegistryUpdate(h, cb)` | `cfg.OnRegistryUpdate(f)` | Registers a service registry update listener. |
@@ -29,7 +30,7 @@ The following table maps the C ABI exports to their original Go counterparts in 
 | `DistConf_GetRESTAddress(h, cap)` | `cfg.GetRESTAddress(cap)` | Resolves REST `host:port`. |
 | `DistConf_GetCapability(h, cap)` | `cfg.GetCapability(cap, &t)` | Returns capability as JSON string. |
 | `DistConf_GetFullConfig(h)` | `cfg` (Live/Common) | Returns the entire configuration as JSON. |
-| `DistConf_Decrypt(h, ciphertext)` | `cfg.Decrypt(ciphertext)` | Decrypts an RSA secret. |
+| `DistConf_Decrypt(h, ciphertext)` | `secret.DecryptForService(...)` | Decrypts an RSA secret using the session's scoped private key (`os.OpenRoot`). |
 | `DistConf_IsValid(h)` | N/A | Checks whether a session handle is active. |
 | `DistConf_GetLastError()` | N/A | Returns the last error message string. |
 | `DistConf_GetLastErrorCode()` | N/A | Returns the last standardized `DISTCONF_*` error code. |

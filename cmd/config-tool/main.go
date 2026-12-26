@@ -22,7 +22,6 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
-	"encoding/pem"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -203,50 +202,23 @@ func generateRSAKeyPair(outputDir string) (privPath, pubPath string, err error) 
 		return "", "", fmt.Errorf("creating directory: %w", err)
 	}
 
-	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	privKey, err := rsa.GenerateKey(rand.Reader, rsaKeyBits)
 	if err != nil {
 		return "", "", fmt.Errorf("generating key: %w", err)
 	}
 
 	privPath = filepath.Join(outputDir, "private.pem")
-	privFile, err := os.OpenFile(privPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-	if err != nil {
-		return "", "", fmt.Errorf("creating private.pem: %w", err)
-	}
-	defer func() {
-		_ = privFile.Close()
-	}()
-
-	privPEM := &pem.Block{
-		Type:  "RSA PRIVATE KEY",
-		Bytes: x509.MarshalPKCS1PrivateKey(privKey),
-	}
-	if err := pem.Encode(privFile, privPEM); err != nil {
-		return "", "", fmt.Errorf("encoding private key: %w", err)
-	}
-	if err := os.Chmod(privPath, 0600); err != nil {
-		return "", "", fmt.Errorf("setting permissions on private.pem: %w", err)
+	if err := writePEMFile(privPath, "RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(privKey), 0600); err != nil {
+		return "", "", err
 	}
 
 	pubPath = filepath.Join(outputDir, "public.pem")
-	pubFile, err := os.OpenFile(pubPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
-	if err != nil {
-		return "", "", fmt.Errorf("creating public.pem: %w", err)
-	}
-	defer func() {
-		_ = pubFile.Close()
-	}()
-
 	pubBytes, err := x509.MarshalPKIXPublicKey(&privKey.PublicKey)
 	if err != nil {
 		return "", "", fmt.Errorf("marshaling public key: %w", err)
 	}
-	pubPEM := &pem.Block{
-		Type:  "PUBLIC KEY",
-		Bytes: pubBytes,
-	}
-	if err := pem.Encode(pubFile, pubPEM); err != nil {
-		return "", "", fmt.Errorf("encoding public key: %w", err)
+	if err := writePEMFile(pubPath, "PUBLIC KEY", pubBytes, 0644); err != nil {
+		return "", "", err
 	}
 
 	return privPath, pubPath, nil

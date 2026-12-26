@@ -10,8 +10,7 @@ tags:
 - '#service/distributed-config'
 - '#state/active'
 ---
-# Configuration Behavior
- & Priority
+# Configuration Behavior & Priority
 
 This document explains how `distributed-config` discovers, loads, and prioritizes configuration data across different environments and profiles.
 
@@ -21,10 +20,10 @@ The library uses **Strategies** to determine how to bootstrap and synchronize da
 
 | Profile | Purpose | Data Source | Sync Mode | File Discovery |
 | :--- | :--- | :--- | :--- | :--- |
-| **Standalone** | Local Dev / Isolated Apps | Local YAML only - No server connection | Disabled | `standalone.yaml` |
-| **Test** | CI/CD / Automated Testing | Network Server + Local YAML (`127.0.0.2` enforced) | GET & PUT | `test.yaml` |
-| **Staging** | Staging / QA | Network Server (Read-only) + Local YAML | GET Only | `staging.yaml` |
-| **Production** | Live Deployment | Network Server (Full Sync) + Local YAML | GET & PUT | `production.yaml` |
+| **Standalone** | Local Dev / Isolated Apps | Local YAML only - No server connection | Disabled | `standalone.yaml` (Required) |
+| **Test** | CI/CD / Automated Testing | Network Server + Local YAML (opt-in `CHECK_TEST_IPS=true`) | GET & PUT | `test.yaml` (Required) |
+| **Staging** | Staging / QA | Network Server (Read-only) + Optional Local YAML | GET Only | `staging.yaml` (Optional) |
+| **Production** | Live Deployment | Network Server (Full Sync) + Optional Local YAML | GET & PUT | `production.yaml` (Optional) |
 
 > [!IMPORTANT]
 > **Missing File Behavior (Prod/Staging)**: The configuration file is **optional**. If missing, the system proceeds using Environment variables (`CF_IP`, `CF_PORT`) to discover the Config Server.
@@ -67,13 +66,16 @@ To ensure ecosystem robustness, the system will **fail-fast** if these mandatory
 
 ## 5. Environment Variables
 
-The library supports dynamic expansion using `${VAR_NAME}` or `${VAR_NAME:default}`.
+The library supports single-pass dynamic expansion using `${VAR_NAME}`, `${VAR_NAME:default}`, or `${VAR_NAME:-default}` (`ProcessNode` in `src/loader/loader.go`; unset variables without defaults expand to `""`, and explicitly quoted `"true"`/`"false"` scalars stay strings).
 
-### Reserved System Variables
-- `NAME`: System Distributed Identity.
-- `CF_IP` / `CF_PORT`: Fallback connection parameters for the Config Server.
-- `LS_IP` / `LS_PORT`: Fallback connection parameters for the Log Server in Environment-First mode.
-- `RESET`: If "true", triggers a local state reset.
+### Reserved System Variables (`src/loader/env_loader.go`)
+- `NAME`: System distributed service identity.
+- `BRAIN_ID`: Brain / namespace identifier.
+- `PUBLIC_IP` / `HOST_IP`: Explicit public/advertised host IP (preserved verbatim; never defaulted to `"127.0.0.1"`).
+- `CF_IP` / `CF_PORT`: Environment-First bootstrap parameters for `config_server`.
+- `LS_IP` / `LS_PORT`: Environment-First bootstrap parameters for `log_server`.
+- `RETRY_BASE_MS` / `RETRY_MAX_SEC` / `REQUEST_TIMEOUT_MS`: Reconnect backoff and RPC timeout tuning.
+- `TLS_MODE` / `LOG_LEVEL` / `WIRETAP_ENABLED` / `NATS_SUBJECT_PREFIX`: Ecosystem transport and observability baselines.
 
 ---
 

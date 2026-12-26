@@ -268,3 +268,83 @@ func TestNewConfigE_FailFastAndWriteOutcomes(t *testing.T) {
 		}
 	})
 }
+
+// -----------------------------------------------------------------------------
+
+type facadeTestLogger struct {
+	mu      sync.Mutex
+	entries []string
+	closed  atomic.Bool
+}
+
+func (l *facadeTestLogger) add(lvl, format string, args ...any) {
+	l.mu.Lock()
+	l.entries = append(l.entries, lvl+":"+fmt.Sprintf(format, args...))
+	l.mu.Unlock()
+}
+
+func (l *facadeTestLogger) Debug(f string, a ...any)    { l.add("DEBUG", f, a...) }
+func (l *facadeTestLogger) Stream(f string, a ...any)   { l.add("STREAM", f, a...) }
+func (l *facadeTestLogger) Info(f string, a ...any)     { l.add("INFO", f, a...) }
+func (l *facadeTestLogger) Logon(f string, a ...any)    { l.add("LOGON", f, a...) }
+func (l *facadeTestLogger) Logout(f string, a ...any)   { l.add("LOGOUT", f, a...) }
+func (l *facadeTestLogger) Trade(f string, a ...any)    { l.add("TRADE", f, a...) }
+func (l *facadeTestLogger) Schedule(f string, a ...any) { l.add("SCHEDULE", f, a...) }
+func (l *facadeTestLogger) Report(f string, a ...any)   { l.add("REPORT", f, a...) }
+func (l *facadeTestLogger) Warning(f string, a ...any)  { l.add("WARNING", f, a...) }
+func (l *facadeTestLogger) Error(f string, a ...any)    { l.add("ERROR", f, a...) }
+func (l *facadeTestLogger) Critical(f string, a ...any) { l.add("CRITICAL", f, a...) }
+func (l *facadeTestLogger) Close() error                { l.closed.Store(true); return nil }
+
+func TestFacade_NewConfigEWithLogger_SetLoggerAndReloadCallbacks(t *testing.T) {
+	writeTempConfigFixture(t)
+
+	bootLog := &facadeTestLogger{}
+	cfg, err := NewConfigEWithLogger("standalone", bootLog)
+	if err != nil {
+		t.Fatalf("NewConfigEWithLogger failed: %v", err)
+	}
+
+	bootLog.mu.Lock()
+	bootCount := len(bootLog.entries)
+	bootLog.mu.Unlock()
+	if bootCount == 0 {
+		t.Fatal("expected cold-path boot checkpoints to be logged via NewConfigEWithLogger")
+	}
+
+	// Atomically swap logger at runtime
+	runtimeLog := &facadeTestLogger{}
+	cfg.SetLogger(runtimeLog)
+
+	var liveHits atomic.Int32
+	cfg.OnLiveConfUpdate(func(map[string]map[string]string) {
+		liveHits.Add(1)
+	})
+	cfg.OnRegistryUpdate(func(map[string][]string) {})
+
+	// Reload must preserve callbacks and emit cold-path INFO through runtimeLog
+	if err := cfg.Reload(); err != nil {
+		t.Fatalf("Reload failed: %v", err)
+	}
+	if err := cfg.SetSingle("reload_sec", "k", "v"); err != nil {
+		t.Fatalf("SetSingle after Reload failed: %v", err)
+	}
+	if liveHits.Load() == 0 {
+		t.Fatal("expected OnLiveConfUpdate callback to fire after Reload")
+	}
+
+	runtimeLog.mu.Lock()
+	rtCount := len(runtimeLog.entries)
+	runtimeLog.mu.Unlock()
+	if rtCount == 0 {
+		t.Fatal("expected Reload checkpoints to route through runtime SetLogger")
+	}
+
+	// Non-owning close contract: Close() must never close caller-owned loggers
+	if err := cfg.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if bootLog.closed.Load() || runtimeLog.closed.Load() {
+		t.Fatal("Config.Close() must NEVER close caller-owned loggers")
+	}
+}

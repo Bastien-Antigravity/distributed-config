@@ -68,6 +68,7 @@ func GetRESTAddress(handle uintptr, capability string) (string, error) {
 // -----------------------------------------------------------------------------
 
 // GetCapability is a Go-native wrapper for DistConf_GetCapability.
+// Uses ResolveCapability directly so only a single JSON serialization pass runs across FFI.
 func GetCapability(handle uintptr, capability string) (string, error) {
 	session, err := AcquireSession(handle)
 	if err != nil {
@@ -76,8 +77,8 @@ func GetCapability(handle uintptr, capability string) (string, error) {
 	defer ReleaseSession(session)
 
 	capKey := sanitizeString(capability)
-	var mergedMap map[string]interface{}
-	if err := session.Config.GetCapability(capKey, &mergedMap); err != nil {
+	mergedMap, err := session.Config.ResolveCapability(capKey)
+	if err != nil {
 		return "", err
 	}
 

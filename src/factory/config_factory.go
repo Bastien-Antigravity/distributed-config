@@ -29,7 +29,7 @@ func NewStrategy(profile string) (interfaces.ConfigStrategy, error) {
 	case "standalone", "devel", "dev", "development":
 		return &strategies.StandaloneStrategy{}, nil
 	case "test":
-		return &strategies.TestStrategy{}, nil
+		return strategies.NewTestStrategy(), nil
 	case "staging", "stage":
 		return &strategies.CloudStrategy{Profile: "staging", ReadOnly: true}, nil
 	case "production", "prod":

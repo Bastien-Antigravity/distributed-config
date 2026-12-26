@@ -101,3 +101,64 @@ func ParseSharePayload(payload interface{}) (map[string]map[string]string, error
 
 	return updates, nil
 }
+
+// -----------------------------------------------------------------------------
+
+func previewSetFrom(base map[string]map[string]string, updates map[string]map[string]string) map[string]map[string]string {
+	newMap := make(map[string]map[string]string, len(base)+len(updates))
+	for s, kv := range base {
+		newMap[s] = kv
+	}
+
+	for section, kv := range updates {
+		existingSec := newMap[section]
+		clonedSec := make(map[string]string, len(existingSec)+len(kv))
+		for k, v := range existingSec {
+			clonedSec[k] = v
+		}
+		for k, v := range kv {
+			if v == "__DELETED__" {
+				delete(clonedSec, k)
+			} else {
+				clonedSec[k] = v
+			}
+		}
+		if len(clonedSec) == 0 {
+			delete(newMap, section)
+		} else {
+			newMap[section] = clonedSec
+		}
+	}
+
+	return newMap
+}
+
+func deleteFrom(base map[string]map[string]string, deletions map[string][]string) map[string]map[string]string {
+	newMap := make(map[string]map[string]string, len(base))
+	for s, kv := range base {
+		newMap[s] = kv
+	}
+
+	for section, keys := range deletions {
+		if existingSec, ok := newMap[section]; ok {
+			if len(keys) == 0 {
+				delete(newMap, section)
+			} else {
+				clonedSec := make(map[string]string, len(existingSec))
+				for k, v := range existingSec {
+					clonedSec[k] = v
+				}
+				for _, k := range keys {
+					delete(clonedSec, k)
+				}
+				if len(clonedSec) == 0 {
+					delete(newMap, section)
+				} else {
+					newMap[section] = clonedSec
+				}
+			}
+		}
+	}
+
+	return newMap
+}

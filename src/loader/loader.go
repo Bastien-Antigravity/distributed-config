@@ -49,7 +49,7 @@ func LoadConfigFromFile(config *models.Config, filePath string) error {
 	if svcName := strings.TrimSpace(config.Common.Name); svcName != "" {
 		secret.SetDefaultServiceName(svcName)
 	}
-	config.Logger.Info("Config Loaded from File: %s", filePath)
+	config.GetLogger().Info("Config Loaded from File: %s", filePath)
 	loadPublicKey(config)
 	return nil
 }
@@ -86,7 +86,7 @@ func loadPublicKey(config *models.Config) {
 						_ = file.Close()
 						if readErr == nil && len(content) <= (1<<20) {
 							config.Common.PublicKey = strings.TrimSpace(string(content))
-							config.Logger.Info("Public Key Loaded from %s", filepath.Join(pubDir, cand))
+							config.GetLogger().Info("Public Key Loaded from %s", filepath.Join(pubDir, cand))
 							return
 						}
 					}
@@ -96,7 +96,10 @@ func loadPublicKey(config *models.Config) {
 	}
 	candidates := []string{path}
 	if path == "" {
-		candidates = []string{"/etc/bastien/public.pem", "./public.pem"}
+		candidates = []string{"/etc/bastien/public.pem"}
+		if os.Getenv("APP_ENV") != "production" {
+			candidates = append(candidates, "./public.pem")
+		}
 	}
 	for _, cand := range candidates {
 		content, err := os.ReadFile(cand)
@@ -104,7 +107,7 @@ func loadPublicKey(config *models.Config) {
 			continue
 		}
 		config.Common.PublicKey = strings.TrimSpace(string(content))
-		config.Logger.Info("Public Key Loaded from %s", cand)
+		config.GetLogger().Info("Public Key Loaded from %s", cand)
 		return
 	}
 }
@@ -120,7 +123,7 @@ func LoadConfigFromFileOptional(config *models.Config, filePath string) (bool, e
 			if strings.TrimSpace(os.Getenv("CONFIG_PATH")) != "" {
 				return false, fmt.Errorf("explicit CONFIG_PATH file not found: %s", filePath)
 			}
-			config.Logger.Info("Config file missing at '%s'. Proceeding with Environment/Server discovery...", filePath)
+			config.GetLogger().Info("Config file missing at '%s'. Proceeding with Environment/Server discovery...", filePath)
 			return false, nil
 		}
 		return false, err
@@ -130,15 +133,6 @@ func LoadConfigFromFileOptional(config *models.Config, filePath string) (bool, e
 	}
 	loadPublicKey(config)
 	return true, nil
-}
-
-// LoadConfigFromFileSafe loads the YAML configuration with safety checks.
-// Behavior: If the file is missing, it returns nil (no error). It DOES NOT
-// generate skeletons. This allows for Environment-First bootstrapping where
-// config tags like CF_IP/CF_PORT are provided via ENV variables.
-func LoadConfigFromFileSafe(config *models.Config, filePath string) error {
-	_, err := LoadConfigFromFileOptional(config, filePath)
-	return err
 }
 
 // -----------------------------------------------------------------------------

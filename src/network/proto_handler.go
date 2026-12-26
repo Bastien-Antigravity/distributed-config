@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Bastien-Antigravity/distributed-config/src/core"
 	pb "github.com/Bastien-Antigravity/distributed-config/src/schemas"
@@ -37,6 +38,24 @@ import (
 // ErrVersionConflict is returned when an OCC update or delete fails due to a version mismatch.
 var ErrVersionConflict = errors.New("concurrent modification detected (version mismatch)")
 
+// configLoggerProxy forwards safe-socket lifecycle logs to the live atomic Logger on *core.Config
+// without owning or closing the caller's logger.
+type configLoggerProxy struct {
+	cfg *core.Config
+}
+
+func (p configLoggerProxy) Debug(f string, a ...any)    { p.cfg.GetLogger().Debug(f, a...) }
+func (p configLoggerProxy) Stream(f string, a ...any)   { p.cfg.GetLogger().Stream(f, a...) }
+func (p configLoggerProxy) Info(f string, a ...any)     { p.cfg.GetLogger().Info(f, a...) }
+func (p configLoggerProxy) Logon(f string, a ...any)    { p.cfg.GetLogger().Logon(f, a...) }
+func (p configLoggerProxy) Logout(f string, a ...any)   { p.cfg.GetLogger().Logout(f, a...) }
+func (p configLoggerProxy) Trade(f string, a ...any)    { p.cfg.GetLogger().Trade(f, a...) }
+func (p configLoggerProxy) Schedule(f string, a ...any) { p.cfg.GetLogger().Schedule(f, a...) }
+func (p configLoggerProxy) Report(f string, a ...any)   { p.cfg.GetLogger().Report(f, a...) }
+func (p configLoggerProxy) Warning(f string, a ...any)  { p.cfg.GetLogger().Warning(f, a...) }
+func (p configLoggerProxy) Error(f string, a ...any)    { p.cfg.GetLogger().Error(f, a...) }
+func (p configLoggerProxy) Critical(f string, a ...any) { p.cfg.GetLogger().Critical(f, a...) }
+
 // -----------------------------------------------------------------------------
 
 type ConfigProtoHandler struct {
@@ -46,13 +65,11 @@ type ConfigProtoHandler struct {
 	// Callbacks
 	onLiveConfUpdate func(map[string]map[string]string)
 	onRegistryUpdate func(map[string][]string)
-	onSyncReceived   func()
 	onSyncApplied    func()
 	onUpdateResult   func(newVersion uint64, err error)
 	onGapDetected    func(expected, received uint64)
-	onResponse       func(msg *pb.ConfigMsg, err error)
-	lastSeenVersion  uint64
-	lastAckedVersion uint64
+	lastSeenVersion  atomic.Uint64
+	lastAckedVersion atomic.Uint64
 	mu               sync.RWMutex
 }
 
@@ -82,12 +99,6 @@ func (h *ConfigProtoHandler) SetOnRegistryUpdate(cb func(map[string][]string)) {
 	h.onRegistryUpdate = cb
 }
 
-func (h *ConfigProtoHandler) SetOnSyncReceived(cb func()) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.onSyncReceived = cb
-}
-
 func (h *ConfigProtoHandler) SetOnSyncApplied(cb func()) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -106,36 +117,22 @@ func (h *ConfigProtoHandler) SetOnUpdateResult(cb func(newVersion uint64, err er
 	h.onUpdateResult = cb
 }
 
-func (h *ConfigProtoHandler) SetOnResponse(cb func(msg *pb.ConfigMsg, err error)) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.onResponse = cb
-}
-
+// GetLastSeenVersion returns the last seen server revision lock-free via atomic load.
 func (h *ConfigProtoHandler) GetLastSeenVersion() uint64 {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.lastSeenVersion
+	return h.lastSeenVersion.Load()
 }
 
 // ResetSessionVersion clears session-local version tracking so a restarted server
 // without server_epoch support can be resynchronized via GET_SYNC.
 func (h *ConfigProtoHandler) ResetSessionVersion() {
-	h.mu.Lock()
-	h.lastSeenVersion = 0
-	h.lastAckedVersion = 0
-	h.mu.Unlock()
+	h.lastSeenVersion.Store(0)
+	h.lastAckedVersion.Store(0)
 	if h.parentConfig != nil {
 		h.parentConfig.ResetRuntimeRevision()
 	}
 }
 
 // -----------------------------------------------------------------------------
-
-// HandleOutgoing builds a protobuf ConfigMsg envelope without OCC version or request ID.
-func (h *ConfigProtoHandler) HandleOutgoing(cmd pb.ConfigMsg_Cmd, payload interface{}) ([]byte, error) {
-	return h.HandleOutgoingWithRequestID(cmd, payload, 0, "")
-}
 
 // HandleOutgoingWithVersion builds an outgoing message with an explicit version for OCC.
 func (h *ConfigProtoHandler) HandleOutgoingWithVersion(cmd pb.ConfigMsg_Cmd, payload interface{}, version uint64) ([]byte, error) {
@@ -191,12 +188,6 @@ func (h *ConfigProtoHandler) handleIncoming(dataSer []byte, responseSink func(ms
 		if responseSink != nil {
 			responseSink(msg, respErr)
 		}
-		h.mu.RLock()
-		respCb := h.onResponse
-		h.mu.RUnlock()
-		if respCb != nil {
-			respCb(msg, respErr)
-		}
 	}
 
 	switch msg.Command {
@@ -206,8 +197,8 @@ func (h *ConfigProtoHandler) handleIncoming(dataSer []byte, responseSink func(ms
 			return fmt.Errorf("failed to decode JSON payload: %w", err)
 		}
 
+		ackedVer := h.lastAckedVersion.Load()
 		h.mu.RLock()
-		ackedVer := h.lastAckedVersion
 		gapCb := h.onGapDetected
 		liveCb := h.onLiveConfUpdate
 		h.mu.RUnlock()
@@ -227,12 +218,10 @@ func (h *ConfigProtoHandler) handleIncoming(dataSer []byte, responseSink func(ms
 		}
 
 		if applied {
-			h.mu.Lock()
 			if msg.Version > 0 {
-				h.lastSeenVersion = h.parentConfig.GetVersion()
-				h.lastAckedVersion = 0
+				h.lastSeenVersion.Store(h.parentConfig.GetVersion())
+				h.lastAckedVersion.Store(0)
 			}
-			h.mu.Unlock()
 			if liveCb != nil {
 				liveCb(parsed)
 			}
@@ -251,13 +240,21 @@ func (h *ConfigProtoHandler) handleIncoming(dataSer []byte, responseSink func(ms
 		}
 
 	case pb.ConfigMsg_ACK:
-		h.mu.Lock()
-		if msg.Version > 0 && msg.Version > h.lastSeenVersion {
-			h.lastSeenVersion = msg.Version
-			h.lastAckedVersion = msg.Version
+		if msg.Version > 0 {
+			for {
+				cur := h.lastSeenVersion.Load()
+				if msg.Version <= cur {
+					break
+				}
+				if h.lastSeenVersion.CompareAndSwap(cur, msg.Version) {
+					h.lastAckedVersion.Store(msg.Version)
+					break
+				}
+			}
 		}
+		h.mu.RLock()
 		updateCb := h.onUpdateResult
-		h.mu.Unlock()
+		h.mu.RUnlock()
 
 		if updateCb != nil {
 			updateCb(msg.Version, nil)
@@ -274,7 +271,7 @@ func (h *ConfigProtoHandler) handleIncoming(dataSer []byte, responseSink func(ms
 
 		if err := h.parentConfig.ReplaceRemoteSnapshot(parsed, msg.ServerEpoch, msg.Version); err != nil {
 			if errors.Is(err, core.ErrStaleSnapshot) {
-				// Reject stale snapshot without firing onSyncReceived/onSyncApplied/onLiveConfUpdate.
+				// Reject stale snapshot without firing onSyncApplied/onLiveConfUpdate.
 				if msg.RequestId != "" || msg.Command == pb.ConfigMsg_GET_SYNC {
 					dispatchResponse(err)
 				}
@@ -284,22 +281,18 @@ func (h *ConfigProtoHandler) handleIncoming(dataSer []byte, responseSink func(ms
 			return err
 		}
 
-		h.mu.Lock()
-		h.lastSeenVersion = h.parentConfig.GetVersion()
-		h.lastAckedVersion = 0
+		h.lastSeenVersion.Store(h.parentConfig.GetVersion())
+		h.lastAckedVersion.Store(0)
+		h.mu.RLock()
 		syncAppliedCb := h.onSyncApplied
 		liveCb := h.onLiveConfUpdate
-		syncCb := h.onSyncReceived
-		h.mu.Unlock()
+		h.mu.RUnlock()
 
 		if syncAppliedCb != nil {
 			syncAppliedCb()
 		}
 		if liveCb != nil {
 			liveCb(parsed)
-		}
-		if syncCb != nil {
-			syncCb()
 		}
 		dispatchResponse(nil)
 
@@ -312,15 +305,23 @@ func (h *ConfigProtoHandler) handleIncoming(dataSer []byte, responseSink func(ms
 			err = errors.New("server reported an error: " + msgStr)
 		}
 
-		h.mu.Lock()
-		if msg.Version > 0 && msg.Version > h.lastSeenVersion {
-			h.lastSeenVersion = msg.Version
-			if h.parentConfig != nil {
-				h.parentConfig.SetVersion(msg.Version)
+		if msg.Version > 0 {
+			for {
+				cur := h.lastSeenVersion.Load()
+				if msg.Version <= cur {
+					break
+				}
+				if h.lastSeenVersion.CompareAndSwap(cur, msg.Version) {
+					if h.parentConfig != nil {
+						h.parentConfig.SetVersion(msg.Version)
+					}
+					break
+				}
 			}
 		}
+		h.mu.RLock()
 		updateCb := h.onUpdateResult
-		h.mu.Unlock()
+		h.mu.RUnlock()
 
 		if updateCb != nil {
 			updateCb(msg.Version, err)

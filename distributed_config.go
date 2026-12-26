@@ -21,9 +21,23 @@ import (
 	"github.com/Bastien-Antigravity/distributed-config/src/loader"
 	"github.com/Bastien-Antigravity/distributed-config/src/network"
 	"github.com/Bastien-Antigravity/distributed-config/src/secret"
+	"github.com/Bastien-Antigravity/distributed-config/src/utils"
 
 	"gopkg.in/yaml.v3"
 )
+
+// -----------------------------------------------------------------------------
+
+// Logger is the canonical 11-level non-owning Printf-style logger interface.
+type Logger = utils.Logger
+
+// NoOpLogger is a zero-allocation Logger discarding all log calls.
+type NoOpLogger = utils.NoOpLogger
+
+// EnsureSafeLogger returns l if non-nil or the shared zero-alloc NoOpLogger singleton.
+func EnsureSafeLogger(l Logger) Logger {
+	return utils.EnsureSafeLogger(l)
+}
 
 // -----------------------------------------------------------------------------
 
@@ -54,6 +68,12 @@ type Config = facade.Config
 // NewE initializes a new configuration instance based on profile and returns cold-path errors explicitly.
 func NewE(profile string) (*Config, error) {
 	return facade.NewConfigE(profile)
+}
+
+// NewEWithLogger initializes a new configuration instance with an explicit non-owning Logger
+// active from cold startup and propagated to underlying safe-socket transports.
+func NewEWithLogger(profile string, logger Logger) (*Config, error) {
+	return facade.NewConfigEWithLogger(profile, logger)
 }
 
 // New initializes a new configuration instance based on the specified profile.

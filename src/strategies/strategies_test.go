@@ -170,7 +170,7 @@ func TestTestStrategy(t *testing.T) {
 		defer func() { _ = os.Chdir(oldCwd) }()
 
 		cfg := &core.Config{Logger: &strategyTestLogger{t: t}}
-		strategy := &TestStrategy{}
+		strategy := NewTestStrategy()
 
 		err := strategy.Load(cfg)
 		if err == nil {
@@ -196,7 +196,7 @@ capabilities:
 		_ = os.WriteFile("test.yaml", []byte(testYaml), 0644)
 
 		cfg := &core.Config{Logger: &strategyTestLogger{t: t}}
-		strategy := &TestStrategy{}
+		strategy := NewTestStrategy()
 
 		err := strategy.Load(cfg)
 		if err != nil {

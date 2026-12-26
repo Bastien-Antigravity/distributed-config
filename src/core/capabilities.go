@@ -94,7 +94,6 @@ func (c *Config) MergeCapabilities(overrides map[string]interface{}) {
 	if len(overrides) == 0 {
 		return
 	}
-	clonedOverrides := cloneCapabilities(overrides)
 
 	for {
 		current := c.capabilities.Load()
@@ -102,9 +101,9 @@ func (c *Config) MergeCapabilities(overrides map[string]interface{}) {
 		if current != nil {
 			base = cloneCapabilities(*current)
 		} else {
-			base = make(map[string]interface{}, len(clonedOverrides))
+			base = make(map[string]interface{}, len(overrides))
 		}
-		merged := DeepMerge(base, cloneCapabilities(clonedOverrides))
+		merged := DeepMerge(base, cloneCapabilities(overrides))
 		if c.capabilities.CompareAndSwap(current, &merged) {
 			return
 		}
@@ -116,7 +115,6 @@ func (c *Config) MergeCapabilitiesDefaults(defaults map[string]interface{}) {
 	if len(defaults) == 0 {
 		return
 	}
-	clonedDefaults := cloneCapabilities(defaults)
 
 	for {
 		current := c.capabilities.Load()
@@ -124,7 +122,7 @@ func (c *Config) MergeCapabilitiesDefaults(defaults map[string]interface{}) {
 		if current != nil {
 			existing = cloneCapabilities(*current)
 		}
-		merged := DeepMerge(cloneCapabilities(clonedDefaults), existing)
+		merged := DeepMerge(cloneCapabilities(defaults), existing)
 		if c.capabilities.CompareAndSwap(current, &merged) {
 			return
 		}
@@ -262,6 +260,7 @@ type endpointKey struct {
 func normalizeEndpointIP(ip string) string {
 	ip = strings.ToLower(strings.Trim(strings.TrimSpace(ip), "[]"))
 	if ip == "localhost" {
+		// safe:ignore: canonical localhost-to-IPv4 equivalence for ValidateUniquePorts collision detection
 		return "127.0.0.1"
 	}
 	return ip

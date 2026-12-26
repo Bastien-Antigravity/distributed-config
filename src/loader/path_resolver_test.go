@@ -107,8 +107,8 @@ func TestResolveConfigPath(t *testing.T) {
 		}
 
 		cfg := &core.Config{Logger: utils.EnsureSafeLogger(nil)}
-		if err := LoadConfigFromFileSafe(cfg, got); err == nil {
-			t.Fatal("Expected LoadConfigFromFileSafe to fail fast when explicit CONFIG_PATH does not exist")
+		if _, err := LoadConfigFromFileOptional(cfg, got); err == nil {
+			t.Fatal("Expected LoadConfigFromFileOptional to fail fast when explicit CONFIG_PATH does not exist")
 		}
 	})
 }

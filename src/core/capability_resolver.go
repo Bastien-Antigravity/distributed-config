@@ -191,8 +191,34 @@ func IsWildcardBindIP(ip string) bool {
 
 // -----------------------------------------------------------------------------
 
-func normalizeCapIdentifier(s string) string {
-	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(s)), "-", "_")
+// equalCapSlug compares two capability/service identifiers case-insensitively with
+// '-' and '_' treated identically and surrounding ASCII whitespace trimmed (zero allocations).
+func equalCapSlug(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca := a[i]
+		cb := b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca == '-' {
+			ca = '_'
+		}
+		if cb == '-' {
+			cb = '_'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
 }
 
 // -----------------------------------------------------------------------------
@@ -205,32 +231,24 @@ func isConcreteHost(v string) bool {
 // -----------------------------------------------------------------------------
 
 func (c *Config) isOwnCapability(capability string) bool {
-	normSvc := normalizeCapIdentifier(c.Common.Name)
-	normCap := normalizeCapIdentifier(capability)
-	if normSvc == "" || normCap == "" {
+	svc := strings.TrimSpace(c.Common.Name)
+	capName := strings.TrimSpace(capability)
+	if svc == "" || capName == "" {
 		return false
 	}
-	return normSvc == normCap || (normSvc == "log_shipper" && normCap == "watchdog_agent")
+	return equalCapSlug(svc, capName) || (equalCapSlug(svc, "log_shipper") && equalCapSlug(capName, "watchdog_agent"))
 }
 
 // -----------------------------------------------------------------------------
 
-func (c *Config) getStaticCapabilityField(capability, key string) string {
-	caps := c.capabilitiesReadOnly()
-	if caps == nil {
-		return ""
-	}
-	capRaw, ok := caps[capability]
-	if !ok {
-		return ""
-	}
+func staticCapField(capRaw interface{}, key string) string {
 	switch capMap := capRaw.(type) {
 	case map[string]interface{}:
-		if capMap[key] != nil {
-			if s, ok := capMap[key].(string); ok {
+		if v := capMap[key]; v != nil {
+			if s, ok := v.(string); ok {
 				return s
 			}
-			return fmt.Sprintf("%v", capMap[key])
+			return fmt.Sprintf("%v", v)
 		}
 	case map[string]string:
 		if s, exists := capMap[key]; exists {
@@ -242,39 +260,61 @@ func (c *Config) getStaticCapabilityField(capability, key string) string {
 
 // -----------------------------------------------------------------------------
 
-func (c *Config) getCapabilityField(capability, key string) string {
-	if v := c.Get(capability, key); v != "" {
-		return v
+func liveCapField(liveSec map[string]string, capsLive map[string]string, capability, key string) string {
+	if liveSec != nil {
+		if v := liveSec[key]; v != "" {
+			return v
+		}
 	}
-	if v := c.Get("capabilities", capability+"."+key); v != "" {
-		return v
+	if len(capsLive) > 0 {
+		if v := capsLive[capability+"."+key]; v != "" {
+			return v
+		}
 	}
-	return c.getStaticCapabilityField(capability, key)
-}
-
-// -----------------------------------------------------------------------------
-
-func (c *Config) getListenHostField(capability, key string) string {
-	if staticVal := c.getStaticCapabilityField(capability, key); IsWildcardBindIP(staticVal) {
-		return strings.TrimSpace(staticVal)
-	}
-	return c.getCapabilityField(capability, key)
+	return ""
 }
 
 // -----------------------------------------------------------------------------
 
 func (c *Config) getAddr(capability, hostKey, portKey string) (string, error) {
+	// Single-snapshot load of immutable capabilities and LiveConfig (lock-free, minimal map lookups).
 	caps := c.capabilitiesReadOnly()
-	_, hasStatic := caps[capability]
-	hasLivePort := c.getCapabilityField(capability, portKey) != ""
-	hasLiveHost := c.getCapabilityField(capability, hostKey) != "" ||
-		c.getCapabilityField(capability, "ip") != "" ||
-		c.getCapabilityField(capability, "bind_"+hostKey) != "" ||
-		c.getCapabilityField(capability, "bind_ip") != "" ||
-		c.getCapabilityField(capability, "advertise_"+hostKey) != "" ||
-		c.getCapabilityField(capability, "advertise_ip") != ""
+	live := c.currentSections()
 
-	if !hasStatic && !hasLivePort && !hasLiveHost {
+	capRaw, hasStatic := caps[capability]
+	var liveSec map[string]string
+	var capsLive map[string]string
+	if live != nil {
+		liveSec = live[capability]
+		capsLive = live["capabilities"]
+	}
+
+	field := func(key string) string {
+		if v := liveCapField(liveSec, capsLive, capability, key); v != "" {
+			return v
+		}
+		if hasStatic {
+			return staticCapField(capRaw, key)
+		}
+		return ""
+	}
+	listenField := func(key string) string {
+		if hasStatic {
+			if staticVal := staticCapField(capRaw, key); IsWildcardBindIP(staticVal) {
+				return strings.TrimSpace(staticVal)
+			}
+		}
+		return field(key)
+	}
+
+	port := field(portKey)
+	if !hasStatic && port == "" &&
+		field(hostKey) == "" &&
+		field("ip") == "" &&
+		field("bind_"+hostKey) == "" &&
+		field("bind_ip") == "" &&
+		field("advertise_"+hostKey) == "" &&
+		field("advertise_ip") == "" {
 		if caps == nil {
 			return "", fmt.Errorf("no capabilities found and no live override for %s", capability)
 		}
@@ -283,24 +323,24 @@ func (c *Config) getAddr(capability, hostKey, portKey string) (string, error) {
 
 	var host string
 	if c.isOwnCapability(capability) {
-		if bindVal := c.getListenHostField(capability, "bind_"+hostKey); isConcreteHost(bindVal) {
+		if bindVal := listenField("bind_" + hostKey); isConcreteHost(bindVal) {
 			host = strings.TrimSpace(bindVal)
-		} else if hostKey != "ip" && !isConcreteHost(c.getCapabilityField(capability, hostKey)) {
-			if bindIP := c.getListenHostField(capability, "bind_ip"); isConcreteHost(bindIP) {
+		} else if hostKey != "ip" && !isConcreteHost(field(hostKey)) {
+			if bindIP := listenField("bind_ip"); isConcreteHost(bindIP) {
 				host = strings.TrimSpace(bindIP)
 			}
 		}
 	} else {
-		if advVal := c.getCapabilityField(capability, "advertise_"+hostKey); isConcreteHost(advVal) {
+		if advVal := field("advertise_" + hostKey); isConcreteHost(advVal) {
 			host = strings.TrimSpace(advVal)
 		} else if hostKey == "ip" {
-			if advIP := c.getCapabilityField(capability, "advertise_ip"); isConcreteHost(advIP) {
+			if advIP := field("advertise_ip"); isConcreteHost(advIP) {
 				host = strings.TrimSpace(advIP)
 			}
 		} else {
-			directHost := c.getCapabilityField(capability, hostKey)
+			directHost := field(hostKey)
 			if !isConcreteHost(directHost) || IsWildcardBindIP(directHost) {
-				if advIP := c.getCapabilityField(capability, "advertise_ip"); isConcreteHost(advIP) {
+				if advIP := field("advertise_ip"); isConcreteHost(advIP) {
 					host = strings.TrimSpace(advIP)
 				}
 			}
@@ -308,22 +348,22 @@ func (c *Config) getAddr(capability, hostKey, portKey string) (string, error) {
 	}
 
 	if host == "" {
-		host = c.getListenHostField(capability, hostKey)
-		if hostKey != "ip" && c.getStaticCapabilityField(capability, hostKey) == "" {
-			if staticIP := c.getStaticCapabilityField(capability, "ip"); IsWildcardBindIP(staticIP) {
-				host = strings.TrimSpace(staticIP)
+		host = listenField(hostKey)
+		if hostKey != "ip" && (!hasStatic || staticCapField(capRaw, hostKey) == "") {
+			if hasStatic {
+				if staticIP := staticCapField(capRaw, "ip"); IsWildcardBindIP(staticIP) {
+					host = strings.TrimSpace(staticIP)
+				}
 			}
 		}
 		if host == "" && hostKey != "ip" {
-			host = c.getListenHostField(capability, "ip")
+			host = listenField("ip")
 		}
 	}
 
 	if host == "" {
 		return "", fmt.Errorf("host key %s (or 'ip') missing or empty in capability %s", hostKey, capability)
 	}
-
-	port := c.getCapabilityField(capability, portKey)
 	if port == "" {
 		return "", fmt.Errorf("port key %s missing or empty in capability %s", portKey, capability)
 	}

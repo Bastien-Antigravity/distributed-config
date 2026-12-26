@@ -57,5 +57,6 @@ func NewDefaultConfig() *Config {
 	}
 	cfg.ReplaceCapabilities(make(map[string]interface{}))
 	cfg.storeRuntimeLocked(initialLive, "", 0)
+	cfg.SetLogger(nil)
 	return cfg
 }

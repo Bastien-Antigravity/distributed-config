@@ -2,23 +2,28 @@
 
 ## Prerequisites
 
-1. Build the Go library:
+1. Build the Go shared library from the repository root:
    ```bash
    make build-lib
    ```
-2. A C++11 compatible compiler (g++, clang).
+2. A C++17-compatible compiler (`g++` or `clang++`).
 
 ## Running Tests
 
 From the `distconf/cpp` directory:
 
 ```bash
-g++ tests/test_distconf.cpp -I. -L../../release -ldistconf -o test_app
-LD_LIBRARY_PATH=../../release ./test_app
+make clean && make test && make clean
+```
+
+Or via the root ABI verification gate:
+
+```bash
+make verify-abi
 ```
 
 ## Coverage
 
-- **RAII Compliance**: Ensures handle is released on scope exit.
-- **Data Integrity**: Verifies Get/Set consistency.
-- **Safety Checks**: Validates mandatory service detection.
+- **RAII & Move Semantics**: Verifies handle lifecycle, `GetABIVersion() == 1`, `IsValid()`, and safe destruction.
+- **Data Integrity & Overrides**: Verifies `Get`/`Set`, `ApplyFileOverride`, `GetAddress`/`GetGRPCAddress`/`GetRESTAddress`, `GetCapability`, `GetFullConfig`, `ShareConfig`, and `Decrypt`.
+- **Safety Checks**: Validates `ValidateMandatoryServices`, `ADR-002` static loading in `examples/ffi_validation.cpp`, and raw `DistConf_GetLastError()` exception propagation.

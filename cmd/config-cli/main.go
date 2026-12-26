@@ -1,5 +1,7 @@
 package main
 
+// cli:allow-print
+
 // =============================================================================
 // ESSENTIAL PROCESS:
 // Command-line interface for inspecting initial configuration state and
@@ -7,7 +9,7 @@ package main
 //
 // DATA FLOW:
 // 1. Input: CLI flag `--profile` (defaults to "standalone").
-// 2. Logic: Instantiates distconf.New(profile), prints snapshot, listens for live updates.
+// 2. Logic: Instantiates distconf.NewE(profile) fail-fast, prints snapshot, listens for updates.
 // 3. Output: Formatted configuration key-values rendered to stdout in real-time.
 //
 // KEY PARAMETERS:
@@ -27,19 +29,22 @@ import (
 // -----------------------------------------------------------------------------
 
 func main() {
-	// Parse command line flags
 	profile := flag.String("profile", "standalone", "Configuration profile (standalone, test, staging, production)")
 	flag.Parse()
 
 	fmt.Printf("Starting Config CLI with profile: %s\n", *profile)
 
-	// Initialize Configuration
-	config := distconf.New(*profile)
+	config, err := distconf.NewE(*profile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error initializing configuration (%s): %v\n", *profile, err)
+		os.Exit(1)
+	}
+	defer func() {
+		_ = config.Close()
+	}()
 
-	// Print initial configuration
 	printConfig(config)
 
-	// Setup update listener
 	config.OnLiveConfUpdate(func(updates map[string]map[string]string) {
 		fmt.Println("\n[Update Received] Configuration changed:")
 		for section, kv := range updates {
@@ -50,7 +55,6 @@ func main() {
 		}
 	})
 
-	// Keep alive to receive updates
 	fmt.Println("\nListening for updates... (Press Ctrl+C to exit)")
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
@@ -58,6 +62,8 @@ func main() {
 
 	fmt.Println("\nShutting down...")
 }
+
+// -----------------------------------------------------------------------------
 
 func printConfig(config *distconf.Config) {
 	fmt.Println("\nCurrent Configuration:")

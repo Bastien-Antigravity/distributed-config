@@ -25,8 +25,8 @@ from tempfile import TemporaryDirectory as tempTemporaryDirectory
 from time import sleep as timeSleep
 from unittest import TestCase as unittestTestCase, main as unittestMain
 
-# Add parent dir to path to import distconf
-sysPath.append(osPathDirname(osPathDirname(osPathAbspath(__file__))))
+# Prioritize local package source ahead of any installed site-packages wheel
+sysPath.insert(0, osPathDirname(osPathDirname(osPathAbspath(__file__))))
 
 from distconf import DistConfig, DistConfError
 
@@ -198,6 +198,29 @@ class TestDistConfigFull(unittestTestCase):
         self.assertEqual(len(registry_events), 0)
         
         cfg.close()
+
+    # -----------------------------------------------------------------------------------------------
+
+    def test_09_abi_version_is_valid_context_manager_and_file_override(self):
+        override_path = osPathJoin(self._tmp_dir.name, "py_override.yaml")
+        with open(override_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                'capabilities:\n'
+                '  py_override_svc:\n'
+                '    ip: "10.99.0.5"\n'
+                '    port: "8443"\n'
+                'local:\n'
+                '  py_flag: true\n'
+            )
+
+        with DistConfig("standalone", lib_path=self.lib_path) as cfg:
+            self.assertEqual(cfg.abi_version(), 1)
+            self.assertTrue(cfg.is_valid())
+            local_cfg = cfg.apply_file_override(override_path)
+            self.assertIs(local_cfg.get("py_flag"), True)
+            self.assertEqual(cfg.get_address("py_override_svc"), "10.99.0.5:8443")
+
+        self.assertFalse(cfg.is_valid())
 
 
 # -----------------------------------------------------------------------------------------------

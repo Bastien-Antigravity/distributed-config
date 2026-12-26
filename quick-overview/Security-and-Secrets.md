@@ -49,9 +49,14 @@ For higher security, sensitive fields can be encrypted. These values are prefixe
 
 A unified CLI tool is provided for key management and encryption.
 
-### Generate Key Pair
+### Generate Key Pairs & mTLS Bundles
 ```bash
+# Single key pair or per-service fleet keys (0600 private keys)
 go run ./cmd/config-tool keygen --dir .
+go run ./cmd/config-tool keygen --all --dir ~/.bastien/keys --pub-dir ~/.bastien/public_keys
+
+# Generate SPIFFE mTLS certificates (including nats-server & timescale-db data-plane SANs)
+go run ./cmd/config-tool tlsgen --ca-dir ~/.bastien/ca --dir ~/.bastien/tls
 ```
 
 ### Encrypt a Secret
@@ -63,11 +68,14 @@ go run ./cmd/config-tool encrypt --key public.pem --token "my-secret-token"
 
 ## 4. Key Discovery Logic
 
-The library searches for the private key in the following order:
+The library searches for the private key in the following strict 5-tier order (`src/secret/crypto.go`):
 1.  Inline PEM string in `BASTIEN_PRIVATE_KEY` environment variable.
 2.  Path specified in `BASTIEN_PRIVATE_KEY_PATH` environment variable or `--key` CLI argument.
-3.  `/etc/bastien/private.pem` (Production default).
-4.  `./private.pem` (Local development fallback).
+3.  Per-service scoped private key via root-confined `os.OpenRoot`: `<BASTIEN_KEYS_DIR:-/etc/bastien/keys>/<service>.pem` (hyphen/underscore normalized forms, plus explicit trusted alias `log-shipper` → `watchdog-agent.pem`; zero silent fallback on RSA mismatch).
+4.  `/etc/bastien/private.pem` (Production / container default).
+5.  `./private.pem` (Local development fallback — **disabled when `APP_ENV=production`**).
+
+Similarly, public key resolution checks `<BASTIEN_PUBLIC_KEYS_DIR>/<service>.pub`, `/etc/bastien/public.pem`, and only checks `./public.pem` in CWD when `APP_ENV != "production"`.
 
 > [!WARNING]
 > If the private key is missing, decryption requests for `ENC(...)` values will fail, returning an explicit error. Plaintext secrets are never silently guessed or exposed.

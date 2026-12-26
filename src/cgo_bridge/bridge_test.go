@@ -237,6 +237,68 @@ local:
 }
 
 // -----------------------------------------------------------------------------
+
+func TestBridge_GetCheckedInvalidHandleAndKeyNotFound(t *testing.T) {
+	setupBridgeTempConfig(t)
+	handle := New("standalone")
+	if handle == 0 {
+		t.Fatal("expected non-zero handle")
+	}
+	defer Close(handle)
+
+	val, found, err := GetChecked(handle, "missing_sec", "missing_key")
+	if err != nil || found || val != "" {
+		t.Fatalf("expected ('', false, nil) for missing key on valid handle, got (%q, %v, %v)", val, found, err)
+	}
+
+	if err := Set(handle, "live_sec", "k", "v"); err != nil {
+		t.Fatalf("Set failed: %v", err)
+	}
+	val, found, err = GetChecked(handle, "live_sec", "k")
+	if err != nil || !found || val != "v" {
+		t.Fatalf("expected ('v', true, nil), got (%q, %v, %v)", val, found, err)
+	}
+
+	_, found, err = GetChecked(999999, "live_sec", "k")
+	if err == nil || found || !strings.Contains(err.Error(), "invalid handle") {
+		t.Fatalf("expected invalid handle error, got found=%v err=%v", found, err)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func BenchmarkCGOBridge_GetCapability(b *testing.B) {
+	tempDir := b.TempDir()
+	fixturePath := filepath.Join(tempDir, "bench_standalone.yaml")
+	fixture := `
+common:
+  name: "bench-app"
+capabilities:
+  config_server:
+    ip: "127.0.0.1"
+    port: "3306"
+`
+	if err := os.WriteFile(fixturePath, []byte(fixture), 0644); err != nil {
+		b.Fatal(err)
+	}
+	b.Setenv("CONFIG_PATH", fixturePath)
+
+	handle := New("standalone")
+	if handle == 0 {
+		b.Fatal("expected non-zero handle")
+	}
+	defer Close(handle)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := GetCapability(handle, "config_server"); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
 // HELPERS
 // -----------------------------------------------------------------------------
 

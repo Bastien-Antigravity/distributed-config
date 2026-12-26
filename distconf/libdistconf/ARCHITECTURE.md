@@ -1,25 +1,20 @@
-# Architecture: libdistconf Bridge
+# Architecture: libdistconf Bridge (`DISTCONF_ABI_VERSION = 1`)
 
-The `libdistconf` bridge acts as the "Point of Truth" for the entire polyglot microservice ecosystem.
+The `libdistconf` bridge acts as the single compiled source of truth for the polyglot microservice ecosystem (Python, Rust, C++, VBA).
 
 ## Layered Design
 
-1.  **Go Core Engine**: The same robust logic used in Go services.
-2.  **Facade Store**: A thread-safe registry in Go that tracks multiple `Config` sessions using opaque `uintptr` handles.
-3.  **CGO Export Layer**: Converts Go types (slices, maps, structs) into C-compatible types (`char*`, `int`).
-4.  **Shared Library**: A self-contained binary artifact that can be loaded via standard dynamic linking (FFI).
+1. **Go Core Engine (`src/core`, `src/facade`, `src/network`, `src/secret`)**: Identical lock-free RCU, epoch-aware OCC, and scoped RSA decryption engine used by native Go services.
+2. **Refcounted Session Registry (`src/cgo_bridge/initialize.go`)**: Tracks active `ConfigSession` instances by wrap-safe opaque `uintptr` handles using `FacadeMu` strictly for map lookup/insert/delete and lock-free per-session atomic reference counting (`AcquireSession` / `ReleaseSession`) for active FFI calls and live/registry C callbacks.
+3. **CGO Export Layer (`cmd/libdistconf/main.go`)**: Enforces `runtime.LockOSThread()`, `_Thread_local` 512-byte error buffers, `NULL` `*C.char` guards (`DISTCONF_ERR_INVALID_INPUT`), C environment variable synchronization (`syncConfigEnvFromC`), and self-contained header generation (`distconf/libdistconf/libdistconf.h`).
+4. **Static-Immortal Shared Library (`ADR-002`)**: Loaded once per host process and never unloaded (`dlclose` is strictly forbidden).
 
-## Thread Safety
+## Thread Safety & Shutdown Draining
 
-All bridge methods are protected by a global mutex in the Facade Store. However, individual `Config` sessions are designed to be thread-safe for reading, while updates trigger atomic swaps of the internal configuration state.
+- Reads (`DistConf_Get`, `DistConf_GetAddress`, `DistConf_GetCapability`, `DistConf_GetFullConfig`) acquire a session reference under `FacadeMu.RLock()`, immediately release `FacadeMu`, and read lock-free atomic RCU snapshots in `core.Config`.
+- `DistConf_Close(handle)` detaches the handle, closes underlying network resources, and waits for all in-flight session references (including active `OnLiveConfUpdate` / `OnRegistryUpdate` C callbacks) to drain before returning — guaranteeing zero use-after-free races without holding `FacadeMu` across I/O.
 
-## Memory Safety
+## Memory Safety & Single-Marshal JSON Glue
 
-Because Go uses a Garbage Collector and C does not, any string returned from Go to C must be explicitly allocated and then explicitly freed.
-*   **The Go Side**: Allocates strings using `C.CString`.
-*   **The C Side**: Must call `DistConf_FreeString` once it has finished copying the data.
-*   **The SDK Side**: All provided SDKs (Python, Rust, C++) handle this automatically via RAII or explicit cleanup helpers.
-
-## JSON as the "Universal Glue"
-
-To avoid complex struct mapping in FFI (which is brittle), the bridge uses JSON strings for all complex data structures (Capabilities, Full Config). This allows the Go core to evolve its internal data structures without breaking the binary interface (ABI) of the shared library.
+- Go-allocated C strings (`C.CString`) returned by getters MUST be freed via `DistConf_FreeString(ptr)`. All SDKs handle this via `try/finally` (Python) or RAII wrappers (`Detail::TakeCString` in C++, `take_c_string` in Rust).
+- `DistConf_GetCapability` serializes `ResolveCapability(name)` in a single JSON marshal pass without intermediate round-trips, keeping the C ABI decoupled from internal Go structs.

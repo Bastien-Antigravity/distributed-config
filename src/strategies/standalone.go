@@ -45,17 +45,17 @@ func (s *StandaloneStrategy) Name() string { return "standalone" }
 // -----------------------------------------------------------------------------
 
 func (s *StandaloneStrategy) Load(cfg *core.Config) error {
-	cfg.Logger.Info("Strategy: Standalone")
+	cfg.GetLogger().Info("Strategy: Standalone")
 
 	// 1. Resolve Path (Exe name or config/ fallback)
 	fullPath := loader.ResolveConfigPath("standalone")
 
-	// 2. Load File (Generates default if missing - standard loader behavior)
+	// 2. Load File (Fails fast if missing)
 	if err := loader.LoadConfigFromFile(cfg, fullPath); err != nil {
 		return err
 	}
 
-	// 3. Env Load (Overrides NAME/RESET if provided dynamically)
+	// 3. Env Load (Overrides NAME/capabilities if provided dynamically)
 	loader.LoadCommonFromEnv(cfg)
 
 	// 4. Validate unique IP:Port endpoints on the cold path
@@ -86,11 +86,9 @@ func (s *StandaloneStrategy) SetWithOCC(cfg *core.Config, updates map[string]map
 // -----------------------------------------------------------------------------
 
 func (s *StandaloneStrategy) SetWithOutcome(cfg *core.Config, updates map[string]map[string]string, expectedVersion uint64) (core.WriteOutcome, error) {
-	if expectedVersion > 0 && expectedVersion != cfg.GetVersion() {
-		return core.WriteRejected, network.ErrVersionConflict
+	if err := cfg.ApplyLocalSetWithOCC(updates, expectedVersion, network.ErrVersionConflict); err != nil {
+		return core.WriteRejected, err
 	}
-	cfg.Set(updates)
-	cfg.SetVersion(cfg.GetVersion() + 1)
 	return core.WriteLocalOnly, nil
 }
 
@@ -111,11 +109,9 @@ func (s *StandaloneStrategy) DeleteKeysWithOCC(cfg *core.Config, deletions map[s
 // -----------------------------------------------------------------------------
 
 func (s *StandaloneStrategy) DeleteKeysWithOutcome(cfg *core.Config, deletions map[string][]string, expectedVersion uint64) (core.WriteOutcome, error) {
-	if expectedVersion > 0 && expectedVersion != cfg.GetVersion() {
-		return core.WriteRejected, network.ErrVersionConflict
+	if err := cfg.ApplyLocalDeleteWithOCC(deletions, expectedVersion, network.ErrVersionConflict); err != nil {
+		return core.WriteRejected, err
 	}
-	cfg.Delete(deletions)
-	cfg.SetVersion(cfg.GetVersion() + 1)
 	return core.WriteLocalOnly, nil
 }
 

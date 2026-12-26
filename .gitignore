@@ -28,6 +28,7 @@ desktop.ini
 # Rust
 target/
 Cargo.lock
+!distconf/rust/Cargo.lock
 
 # Go
 vendor/
@@ -51,6 +52,7 @@ dist/
 # C++ & Polyglot Shared Libraries
 build/
 bin/
+distconf/cpp/bin/
 cmd/config-tool/config-tool
 cmd/config-cli/config-cli
 obj/
@@ -67,11 +69,9 @@ distconf/libdistconf/*.so
 distconf/python/distconf/*.dylib
 distconf/python/distconf/*.so
 
-# Auto-generated Test YAMLs (exclude canonical standalone.yaml symlinks)
+# Auto-generated Test YAMLs
 distconf/rust/*.yaml
-!distconf/rust/standalone.yaml
 distconf/python/*.yaml
-!distconf/python/standalone.yaml
 src/cgo_bridge/*.yaml
 
 # --- Secrets & Config ---
@@ -96,5 +96,6 @@ temp/
 *.pyc
 .venv/
 .pytest_cache/
+.ruff_cache/
 .coverage
 htmlcov/

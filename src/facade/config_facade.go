@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/Bastien-Antigravity/distributed-config/src/core"
 	"github.com/Bastien-Antigravity/distributed-config/src/factory"
@@ -40,7 +41,9 @@ type Config struct {
 	handler  *network.ConfigProtoHandler
 
 	// Callbacks
+	cbMu                   sync.RWMutex
 	ParentOnLiveConfUpdate func(map[string]map[string]string)
+	ParentOnRegistryUpdate func(map[string][]string)
 }
 
 // -----------------------------------------------------------------------------
@@ -48,15 +51,21 @@ type Config struct {
 // NewConfigE initializes the configuration based on profile and fails fast on any startup error.
 // Intentional offline cloud boot remains permitted when CloudStrategy.Load succeeds with a valid seed.
 func NewConfigE(profile string) (*Config, error) {
+	return NewConfigEWithLogger(profile, nil)
+}
+
+// NewConfigEWithLogger initializes the configuration with an explicit non-owning Logger
+// from the very first cold-path checkpoint and fails fast on any startup error.
+func NewConfigEWithLogger(profile string, logger utils.Logger) (*Config, error) {
 	cfgData := core.NewDefaultConfig()
-	cfgData.Logger = utils.EnsureSafeLogger(nil)
+	cfgData.SetLogger(logger)
 
 	configWrapper := &Config{
 		Config: cfgData,
 	}
 
 	profile = strings.TrimSpace(profile)
-	cfgData.Logger.Info("Initializing Config with Profile: %s", profile)
+	cfgData.GetLogger().Info("Initializing Config with Profile: %s", profile)
 
 	strategy, err := factory.NewStrategy(profile)
 	if err != nil {
@@ -94,8 +103,7 @@ func NewConfig(profile string) *Config {
 	cfg, err := NewConfigE(profile)
 	if err != nil {
 		fallback := core.NewDefaultConfig()
-		fallback.Logger = utils.EnsureSafeLogger(nil)
-		fallback.Logger.Error("Config initialization error (%s): %v", profile, err)
+		fallback.GetLogger().Error("Config initialization error (%s): %v", profile, err)
 		return &Config{Config: fallback}
 	}
 	return cfg
@@ -103,7 +111,7 @@ func NewConfig(profile string) *Config {
 
 // -----------------------------------------------------------------------------
 
-// GetVersion returns the last seen server configuration version.
+// GetVersion returns the last seen server configuration version lock-free.
 func (config *Config) GetVersion() uint64 {
 	if config.handler != nil {
 		return config.handler.GetLastSeenVersion()
@@ -111,14 +119,26 @@ func (config *Config) GetVersion() uint64 {
 	return config.Config.GetVersion()
 }
 
+func (config *Config) liveUpdateCallback() func(map[string]map[string]string) {
+	config.cbMu.RLock()
+	cb := config.ParentOnLiveConfUpdate
+	config.cbMu.RUnlock()
+	return cb
+}
+
 func (config *Config) OnLiveConfUpdate(onLiveConfUpdateFn func(map[string]map[string]string)) {
+	config.cbMu.Lock()
 	config.ParentOnLiveConfUpdate = onLiveConfUpdateFn
+	config.cbMu.Unlock()
 	if config.handler != nil {
 		config.handler.SetOnLiveConfUpdate(onLiveConfUpdateFn)
 	}
 }
 
 func (config *Config) OnRegistryUpdate(onRegistryUpdateFn func(map[string][]string)) {
+	config.cbMu.Lock()
+	config.ParentOnRegistryUpdate = onRegistryUpdateFn
+	config.cbMu.Unlock()
 	if config.handler != nil {
 		config.handler.SetOnRegistryUpdate(onRegistryUpdateFn)
 	}
@@ -130,7 +150,7 @@ func (config *Config) OnRegistryUpdate(onRegistryUpdateFn func(map[string][]stri
 func (config *Config) Set(updates map[string]map[string]string) error {
 	if config.strategy != nil {
 		if err := config.strategy.Set(config.Config, updates); err != nil {
-			config.Logger.Error("Strategy.Set failed: %v", err)
+			config.GetLogger().Error("Strategy.Set failed: %v", err)
 			return err
 		}
 
@@ -144,8 +164,8 @@ func (config *Config) Set(updates map[string]map[string]string) error {
 		config.Config.Set(updates)
 	}
 
-	if config.ParentOnLiveConfUpdate != nil {
-		config.ParentOnLiveConfUpdate(*config.LiveConfig.Load())
+	if cb := config.liveUpdateCallback(); cb != nil {
+		cb(*config.LiveConfig.Load())
 	}
 	return nil
 }
@@ -171,18 +191,20 @@ func (config *Config) SetWithOutcome(updates map[string]map[string]string, expec
 	if config.strategy != nil {
 		outcome, err := config.strategy.SetWithOutcome(config.Config, updates, expectedVersion)
 		if err != nil {
-			config.Logger.Error("Strategy.SetWithOutcome failed (%s): %v", outcome.String(), err)
+			config.GetLogger().Error("Strategy.SetWithOutcome failed (%s): %v", outcome.String(), err)
 			return outcome, err
 		}
-		if outcome == core.WriteLocalOnly && config.ParentOnLiveConfUpdate != nil {
-			config.ParentOnLiveConfUpdate(*config.LiveConfig.Load())
+		if outcome == core.WriteLocalOnly {
+			if cb := config.liveUpdateCallback(); cb != nil {
+				cb(*config.LiveConfig.Load())
+			}
 		}
 		return outcome, nil
 	}
 
 	config.Config.Set(updates)
-	if config.ParentOnLiveConfUpdate != nil {
-		config.ParentOnLiveConfUpdate(*config.LiveConfig.Load())
+	if cb := config.liveUpdateCallback(); cb != nil {
+		cb(*config.LiveConfig.Load())
 	}
 	return core.WriteLocalOnly, nil
 }
@@ -191,8 +213,8 @@ func (config *Config) SetWithOutcome(updates map[string]map[string]string, expec
 // claiming distributed persistence to config-server.
 func (config *Config) SetLocalOnly(updates map[string]map[string]string) (core.WriteOutcome, error) {
 	config.Config.Set(updates)
-	if config.ParentOnLiveConfUpdate != nil {
-		config.ParentOnLiveConfUpdate(*config.LiveConfig.Load())
+	if cb := config.liveUpdateCallback(); cb != nil {
+		cb(*config.LiveConfig.Load())
 	}
 	return core.WriteLocalOnly, nil
 }
@@ -219,18 +241,20 @@ func (config *Config) DeleteKeysWithOutcome(deletions map[string][]string, expec
 	if config.strategy != nil {
 		outcome, err := config.strategy.DeleteKeysWithOutcome(config.Config, deletions, expectedVersion)
 		if err != nil {
-			config.Logger.Error("Strategy.DeleteKeysWithOutcome failed (%s): %v", outcome.String(), err)
+			config.GetLogger().Error("Strategy.DeleteKeysWithOutcome failed (%s): %v", outcome.String(), err)
 			return outcome, err
 		}
-		if outcome == core.WriteLocalOnly && config.ParentOnLiveConfUpdate != nil {
-			config.ParentOnLiveConfUpdate(*config.LiveConfig.Load())
+		if outcome == core.WriteLocalOnly {
+			if cb := config.liveUpdateCallback(); cb != nil {
+				cb(*config.LiveConfig.Load())
+			}
 		}
 		return outcome, nil
 	}
 
 	config.Config.Delete(deletions)
-	if config.ParentOnLiveConfUpdate != nil {
-		config.ParentOnLiveConfUpdate(*config.LiveConfig.Load())
+	if cb := config.liveUpdateCallback(); cb != nil {
+		cb(*config.LiveConfig.Load())
 	}
 	return core.WriteLocalOnly, nil
 }
@@ -264,8 +288,17 @@ func (config *Config) Reload() error {
 		return err
 	}
 	config.handler = config.strategy.GetHandler()
-	if config.handler != nil && config.ParentOnLiveConfUpdate != nil {
-		config.handler.SetOnLiveConfUpdate(config.ParentOnLiveConfUpdate)
+	if config.handler != nil {
+		config.cbMu.RLock()
+		liveCb := config.ParentOnLiveConfUpdate
+		regCb := config.ParentOnRegistryUpdate
+		config.cbMu.RUnlock()
+		if liveCb != nil {
+			config.handler.SetOnLiveConfUpdate(liveCb)
+		}
+		if regCb != nil {
+			config.handler.SetOnRegistryUpdate(regCb)
+		}
 	}
 	return nil
 }
@@ -324,6 +357,6 @@ func (config *Config) ApplyFileOverride(filePath string) (string, error) {
 		}
 	}
 
-	config.Logger.Info("Standardized File Override applied from: %s", filePath)
+	config.GetLogger().Info("Standardized File Override applied from: %s", filePath)
 	return localJSON, nil
 }

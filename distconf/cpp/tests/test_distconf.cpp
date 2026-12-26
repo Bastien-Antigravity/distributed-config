@@ -112,6 +112,39 @@ void test_validation() {
   std::cout << "  Passed." << std::endl;
 }
 
+void test_abi_version_is_valid_and_file_override() {
+  std::cout << "Testing C ABI v1 Version, IsValid, Move & ApplyFileOverride..." << std::endl;
+  std::string override_path =
+      "/tmp/distconf_cpp_override_" + std::to_string(getpid()) + ".yaml";
+  {
+    std::ofstream ofs(override_path);
+    ofs << "capabilities:\n"
+        << "  cpp_override_svc:\n"
+        << "    ip: \"10.77.0.9\"\n"
+        << "    port: \"9111\"\n"
+        << "local:\n"
+        << "  cpp_flag: true\n";
+  }
+
+  DistConfig cfg("standalone");
+  assert(cfg.GetABIVersion() == 1);
+  assert(cfg.IsValid() == true);
+
+  DistConfig moved(std::move(cfg));
+  assert(cfg.IsValid() == false);
+  assert(moved.IsValid() == true);
+
+  std::string local_json = moved.ApplyFileOverride(override_path);
+  assert(local_json.find("cpp_flag") != std::string::npos);
+  assert(moved.GetAddress("cpp_override_svc") == "10.77.0.9:9111");
+
+  moved.Close();
+  assert(moved.IsValid() == false);
+  std::remove(override_path.c_str());
+
+  std::cout << "  Passed." << std::endl;
+}
+
 int main() {
   std::string cfg_path =
       "/tmp/distconf_cpp_test_" + std::to_string(getpid()) + ".yaml";
@@ -137,6 +170,7 @@ int main() {
     test_ecosystem_sharing();
     test_security();
     test_validation();
+    test_abi_version_is_valid_and_file_override();
 
     std::cout << "\n=======================================" << std::endl;
     std::cout << "  All C++ SDK Parity Tests Passed! " << std::endl;
