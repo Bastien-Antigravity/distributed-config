@@ -20,6 +20,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -127,6 +128,18 @@ public:
         return detail::TakeCString(
             DistConf_Get(handle_, const_cast<char*>(section.c_str()), const_cast<char*>(key.c_str())),
             "");
+    }
+
+    std::optional<std::string> Lookup(const std::string& section, const std::string& key) const {
+        char* ptr = DistConf_Get(handle_, const_cast<char*>(section.c_str()), const_cast<char*>(key.c_str()));
+        if (!ptr) {
+            int code = DistConf_GetLastErrorCode();
+            if (code == DISTCONF_ERR_KEY_NOT_FOUND) {
+                return std::nullopt;
+            }
+            throw std::runtime_error("DistConf Lookup failed (" + std::to_string(code) + "): " + GetLastError());
+        }
+        return detail::TakeCString(ptr, "");
     }
 
     bool Set(const std::string& section, const std::string& key, const std::string& value) {

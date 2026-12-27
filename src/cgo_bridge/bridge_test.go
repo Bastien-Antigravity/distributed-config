@@ -107,6 +107,8 @@ func TestBridge_LiveUpdate(t *testing.T) {
 		updated := make(chan bool, 1)
 		session.Config.OnLiveConfUpdate(func(updates map[string]map[string]string) {
 			if updates["live"]["key"] == "new-value" {
+				// Mutating the callback payload must never corrupt internal RCU snapshot state.
+				updates["live"]["key"] = "corrupted-by-callback"
 				updated <- true
 			}
 		})
@@ -121,7 +123,9 @@ func TestBridge_LiveUpdate(t *testing.T) {
 
 		select {
 		case <-updated:
-			// Success
+			if got := Get(handle, "live", "key"); got != "new-value" {
+				t.Fatalf("expected internal RCU state to stay 'new-value' after callback mutation, got %q", got)
+			}
 		case <-time.After(1 * time.Second):
 			t.Error("Timed out waiting for live update callback")
 		}
@@ -249,6 +253,14 @@ func TestBridge_GetCheckedInvalidHandleAndKeyNotFound(t *testing.T) {
 	val, found, err := GetChecked(handle, "missing_sec", "missing_key")
 	if err != nil || found || val != "" {
 		t.Fatalf("expected ('', false, nil) for missing key on valid handle, got (%q, %v, %v)", val, found, err)
+	}
+
+	if err := Set(handle, "live_sec", "empty_key", ""); err != nil {
+		t.Fatalf("Set empty failed: %v", err)
+	}
+	val, found, err = GetChecked(handle, "live_sec", "empty_key")
+	if err != nil || !found || val != "" {
+		t.Fatalf("expected ('', true, nil) for existing empty key, got (%q, %v, %v)", val, found, err)
 	}
 
 	if err := Set(handle, "live_sec", "k", "v"); err != nil {

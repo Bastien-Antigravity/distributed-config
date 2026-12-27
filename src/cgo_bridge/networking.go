@@ -102,7 +102,7 @@ func GetFullConfig(handle uintptr) (string, error) {
 	full := map[string]interface{}{
 		"common":       session.Config.Common,
 		"capabilities": session.Config.CapabilitiesSnapshot(),
-		"live":         session.Config.LiveConfig.Load(),
+		"live":         session.Config.GetRuntimeSnapshot().Sections,
 	}
 
 	jsonData, err := json.Marshal(full)

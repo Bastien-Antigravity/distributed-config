@@ -37,9 +37,17 @@ void test_data_operations() {
   std::cout << "Testing Data Operations (Get/Set/FullConfig)..." << std::endl;
   DistConfig cfg("standalone");
 
+  // Presence detection: missing vs existing empty vs non-empty
+  assert(!cfg.Lookup("cpp_test", "missing").has_value());
+  cfg.Set("cpp_test", "empty_key", "");
+  auto empty_val = cfg.Lookup("cpp_test", "empty_key");
+  assert(empty_val.has_value() && empty_val->empty());
+
   // Set/Get
   cfg.Set("cpp_test", "key1", "val1");
   assert(cfg.Get("cpp_test", "key1") == "val1");
+  auto present_val = cfg.Lookup("cpp_test", "key1");
+  assert(present_val.has_value() && *present_val == "val1");
 
   // Full Config
   std::string full = cfg.GetFullConfig();

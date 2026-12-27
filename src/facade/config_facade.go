@@ -126,6 +126,14 @@ func (config *Config) liveUpdateCallback() func(map[string]map[string]string) {
 	return cb
 }
 
+// dispatchLiveUpdate delivers a detached copy of live sections to the registered callback
+// so external observers cannot mutate internal RCU snapshot maps.
+func (config *Config) dispatchLiveUpdate() {
+	if cb := config.liveUpdateCallback(); cb != nil {
+		cb(config.GetRuntimeSnapshot().Sections)
+	}
+}
+
 func (config *Config) OnLiveConfUpdate(onLiveConfUpdateFn func(map[string]map[string]string)) {
 	config.cbMu.Lock()
 	config.ParentOnLiveConfUpdate = onLiveConfUpdateFn
@@ -164,9 +172,7 @@ func (config *Config) Set(updates map[string]map[string]string) error {
 		config.Config.Set(updates)
 	}
 
-	if cb := config.liveUpdateCallback(); cb != nil {
-		cb(*config.LiveConfig.Load())
-	}
+	config.dispatchLiveUpdate()
 	return nil
 }
 
@@ -195,17 +201,13 @@ func (config *Config) SetWithOutcome(updates map[string]map[string]string, expec
 			return outcome, err
 		}
 		if outcome == core.WriteLocalOnly {
-			if cb := config.liveUpdateCallback(); cb != nil {
-				cb(*config.LiveConfig.Load())
-			}
+			config.dispatchLiveUpdate()
 		}
 		return outcome, nil
 	}
 
 	config.Config.Set(updates)
-	if cb := config.liveUpdateCallback(); cb != nil {
-		cb(*config.LiveConfig.Load())
-	}
+	config.dispatchLiveUpdate()
 	return core.WriteLocalOnly, nil
 }
 
@@ -213,9 +215,7 @@ func (config *Config) SetWithOutcome(updates map[string]map[string]string, expec
 // claiming distributed persistence to config-server.
 func (config *Config) SetLocalOnly(updates map[string]map[string]string) (core.WriteOutcome, error) {
 	config.Config.Set(updates)
-	if cb := config.liveUpdateCallback(); cb != nil {
-		cb(*config.LiveConfig.Load())
-	}
+	config.dispatchLiveUpdate()
 	return core.WriteLocalOnly, nil
 }
 
@@ -245,17 +245,13 @@ func (config *Config) DeleteKeysWithOutcome(deletions map[string][]string, expec
 			return outcome, err
 		}
 		if outcome == core.WriteLocalOnly {
-			if cb := config.liveUpdateCallback(); cb != nil {
-				cb(*config.LiveConfig.Load())
-			}
+			config.dispatchLiveUpdate()
 		}
 		return outcome, nil
 	}
 
 	config.Config.Delete(deletions)
-	if cb := config.liveUpdateCallback(); cb != nil {
-		cb(*config.LiveConfig.Load())
-	}
+	config.dispatchLiveUpdate()
 	return core.WriteLocalOnly, nil
 }
 

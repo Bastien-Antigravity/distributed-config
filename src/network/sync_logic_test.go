@@ -32,7 +32,7 @@ func TestMergeBugReproduction(t *testing.T) {
 		"SECTION_A": {"KEY1": "VAL1"},
 		"SECTION_B": {"KEY2": "VAL2"},
 	}
-	config.LiveConfig.Store(&initialMap)
+	config.ReplaceLive(initialMap)
 
 	handler := NewConfigHandler("TestHandler", config)
 

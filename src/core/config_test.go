@@ -26,7 +26,7 @@ import (
 func TestConfig_SetAndGet(t *testing.T) {
 	cfg := &Config{}
 	initialMap := make(map[string]map[string]string)
-	cfg.LiveConfig.Store(&initialMap)
+	cfg.ReplaceLive(initialMap)
 
 	t.Run("SingleUpdate", func(t *testing.T) {
 		updates := map[string]map[string]string{
@@ -71,7 +71,7 @@ func TestConfig_SetAndGet(t *testing.T) {
 func TestConfig_ShareConfig(t *testing.T) {
 	cfg := &Config{}
 	initialMap := make(map[string]map[string]string)
-	cfg.LiveConfig.Store(&initialMap)
+	cfg.ReplaceLive(initialMap)
 
 	t.Run("ShareNestedMap", func(t *testing.T) {
 		payload := map[string]map[string]string{
@@ -161,7 +161,7 @@ func TestConfig_ShadowPort(t *testing.T) {
 		},
 	})
 	initialMap := make(map[string]map[string]string)
-	cfg.LiveConfig.Store(&initialMap)
+	cfg.ReplaceLive(initialMap)
 
 	t.Run("MissingGRPCPortReturnsError", func(t *testing.T) {
 		_, err := cfg.GetGRPCAddress("my_service")
@@ -221,7 +221,7 @@ func TestConfig_ShadowPort(t *testing.T) {
 func TestConfig_Concurrency(t *testing.T) {
 	cfg := &Config{}
 	initialMap := make(map[string]map[string]string)
-	cfg.LiveConfig.Store(&initialMap)
+	cfg.ReplaceLive(initialMap)
 
 	const workers = 10
 	const iterations = 100
@@ -266,7 +266,7 @@ func TestConfig_WildcardBindPreservedOverLiveConfig(t *testing.T) {
 		},
 	})
 	initialMap := make(map[string]map[string]string)
-	cfg.LiveConfig.Store(&initialMap)
+	cfg.ReplaceLive(initialMap)
 
 	cfg.Set(map[string]map[string]string{
 		"notif_server": {
@@ -319,7 +319,7 @@ func TestConfig_WildcardBindPreservedOverLiveConfig(t *testing.T) {
 func TestConfig_ConcurrentWritersNoLostUpdates(t *testing.T) {
 	cfg := &Config{}
 	initialMap := make(map[string]map[string]string)
-	cfg.LiveConfig.Store(&initialMap)
+	cfg.ReplaceLive(initialMap)
 
 	const workers = 32
 	var wg sync.WaitGroup
@@ -382,7 +382,7 @@ func TestConfig_DynamicCapabilityGetAddress(t *testing.T) {
 		},
 	})
 	initialMap := make(map[string]map[string]string)
-	cfg.LiveConfig.Store(&initialMap)
+	cfg.ReplaceLive(initialMap)
 
 	// Unknown capability not in static or live must still fail
 	if _, err := cfg.GetAddress("dynamic_service"); err == nil {
@@ -630,11 +630,25 @@ func BenchmarkConfig_Get(b *testing.B) {
 		"timescale_db": {"host": "127.0.0.1", "port": "5432"},
 		"nats":         {"ip": "127.0.0.1", "port": "4222"},
 	}
-	cfg.LiveConfig.Store(&initial)
+	cfg.ReplaceLive(initial)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = cfg.Get("timescale_db", "port")
+	}
+}
+
+func BenchmarkConfig_Lookup(b *testing.B) {
+	cfg := &Config{}
+	initial := map[string]map[string]string{
+		"timescale_db": {"host": "127.0.0.1", "port": "5432"},
+		"nats":         {"ip": "127.0.0.1", "port": "4222"},
+	}
+	cfg.ReplaceLive(initial)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = cfg.Lookup("timescale_db", "port")
 	}
 }
 
@@ -686,7 +700,7 @@ func BenchmarkConfig_SetDelta(b *testing.B) {
 	for i := 0; i < 32; i++ {
 		initial["service_"+string(rune('A'+i))] = map[string]string{"ip": "127.0.0.1", "port": "8000"}
 	}
-	cfg.LiveConfig.Store(&initial)
+	cfg.ReplaceLive(initial)
 	delta := map[string]map[string]string{"service_A": {"port": "9000"}}
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -742,5 +756,64 @@ func TestConfig_ApplyLocalSetAndDeleteWithOCC_ConcurrentRace(t *testing.T) {
 	}
 	if cfg.GetVersion() != 3 || cfg.Get("sec", "k") != "" {
 		t.Fatalf("expected version 3 and deleted sec.k, got ver=%d val=%q", cfg.GetVersion(), cfg.Get("sec", "k"))
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestConfig_LookupDistinguishesEmptyFromMissingAndDetachesPreview(t *testing.T) {
+	cfg := NewDefaultConfig()
+
+	// Missing key -> ("", false)
+	if val, found := cfg.Lookup("sec", "missing"); found || val != "" {
+		t.Fatalf("expected missing key ('', false), got (%q, %v)", val, found)
+	}
+
+	// Unconfigured CommonConfig field -> ("", false); configured default -> (val, true)
+	if val, found := cfg.Lookup("common", "name"); found || val != "" {
+		t.Fatalf("expected unconfigured common.name ('', false), got (%q, %v)", val, found)
+	}
+	if val, found := cfg.Lookup("common", "log_level"); !found || val != DefaultLogLevel {
+		t.Fatalf("expected default common.log_level (%q, true), got (%q, %v)", DefaultLogLevel, val, found)
+	}
+
+	// Explicit empty value in LiveConfig -> ("", true), non-empty -> ("v1", true)
+	cfg.Set(map[string]map[string]string{
+		"sec": {
+			"empty": "",
+			"k":     "v1",
+		},
+	})
+	if val, found := cfg.Lookup("sec", "empty"); !found || val != "" {
+		t.Fatalf("expected existing empty key ('', true), got (%q, %v)", val, found)
+	}
+	if val, found := cfg.Lookup("sec", "k"); !found || val != "v1" {
+		t.Fatalf("expected existing key ('v1', true), got (%q, %v)", val, found)
+	}
+
+	// PreviewSet(nil) must return a detached copy so external mutation cannot corrupt internal RCU state
+	preview := cfg.PreviewSet(nil)
+	(*preview)["sec"]["k"] = "mutated-externally"
+	if got := cfg.Get("sec", "k"); got != "v1" {
+		t.Fatalf("PreviewSet(nil) aliased internal map: expected 'v1', got %q", got)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func TestConfig_LegacyLiveConfigStoreCompatibility(t *testing.T) {
+	// Ensures downstream consumers (e.g. notif-server tests) calling LiveConfig.Store directly remain compatible.
+	cfg := NewDefaultConfig()
+	legacy := map[string]map[string]string{
+		"alerts": {"enabled": "true"},
+	}
+	cfg.LiveConfig.Store(&legacy)
+
+	if val, found := cfg.Lookup("alerts", "enabled"); !found || val != "true" {
+		t.Fatalf("expected legacy LiveConfig.Store value ('true', true), got (%q, %v)", val, found)
+	}
+	snap := cfg.GetRuntimeSnapshot()
+	if snap.Sections["alerts"]["enabled"] != "true" {
+		t.Fatalf("expected GetRuntimeSnapshot to see legacy LiveConfig.Store, got %+v", snap.Sections)
 	}
 }

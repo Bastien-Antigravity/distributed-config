@@ -98,9 +98,15 @@ class TestDistConfigFull(unittestTestCase):
     def test_02_data_access(self):
         cfg = DistConfig("standalone", lib_path=self.lib_path)
         
+        # Presence detection: missing vs existing empty vs non-empty
+        self.assertEqual(cfg.lookup("py_test", "missing_key"), ("", False))
+        cfg.set("py_test", "empty_key", "")
+        self.assertEqual(cfg.lookup("py_test", "empty_key"), ("", True))
+
         # Basic Set/Get
         cfg.set("py_test", "key1", "value1")
         self.assertEqual(cfg.get("py_test", "key1"), "value1")
+        self.assertEqual(cfg.lookup("py_test", "key1"), ("value1", True))
         
         # Get Full Config
         full = cfg.get_full_config()

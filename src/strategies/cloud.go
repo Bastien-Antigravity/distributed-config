@@ -133,21 +133,33 @@ func (s *CloudStrategy) Load(cfg *core.Config) error {
 		addr := fmt.Sprintf("%s:%s", cs.IP, cs.Port)
 		client, err := network.NewClient(addr, cfg)
 		if err == nil {
-			s.Client = client
-			s.Client.Handler.SetOnSyncApplied(func() {
+			client.RequireSync()
+			client.Handler.SetOnSyncApplied(func() {
 				hydrateCapabilitiesFromLiveConfig(cfg, seedCaps)
 				applyLocalCapabilityOverrides(true)
 				syncCapabilitiesToLiveConfig(cfg)
 			})
 			if _, syncErr := client.GetConfig(); syncErr == nil {
+				s.Client = client
 				serverHydrated = true
 				cfg.GetLogger().Info("Cloud (%s): Loaded configuration from Server", s.Profile)
 			} else {
-				cfg.GetLogger().Warning("Cloud (%s): Failed to load configuration from Server: %v", s.Profile, syncErr)
+				cfg.GetLogger().Warning("Cloud (%s): Failed to load configuration from Server (%v); closing unsynchronized socket", s.Profile, syncErr)
+				_ = client.Close()
+				if s.Profile != "test" {
+					s.Client = network.NewDisconnectedClient(addr, cfg)
+					s.Client.RequireSync()
+					s.Client.Handler.SetOnSyncApplied(func() {
+						hydrateCapabilitiesFromLiveConfig(cfg, seedCaps)
+						applyLocalCapabilityOverrides(true)
+						syncCapabilitiesToLiveConfig(cfg)
+					})
+				}
 			}
 		} else if s.Profile != "test" {
 			cfg.GetLogger().Warning("Cloud (%s): Could not connect to Config Server at %s (%v); scheduling background Watch() recovery", s.Profile, addr, err)
 			s.Client = network.NewDisconnectedClient(addr, cfg)
+			s.Client.RequireSync()
 			s.Client.Handler.SetOnSyncApplied(func() {
 				hydrateCapabilitiesFromLiveConfig(cfg, seedCaps)
 				applyLocalCapabilityOverrides(true)
@@ -213,6 +225,9 @@ func (s *CloudStrategy) Sync(cfg *core.Config) error {
 	if s.Client == nil || !s.Client.IsConnected() {
 		return fmt.Errorf("cloud strategy (%s): %w", s.Profile, core.ErrConfigServerOffline)
 	}
+	if !s.Client.IsReadyForMutation() {
+		return fmt.Errorf("cloud strategy (%s): %w", s.Profile, core.ErrConfigNotSynchronized)
+	}
 	if s.ReadOnly {
 		cfg.GetLogger().Info("Cloud (%s): Sync push skipped (Read-Only Mode; server connected)", s.Profile)
 		return nil
@@ -255,6 +270,9 @@ func (s *CloudStrategy) SetWithOutcome(cfg *core.Config, updates map[string]map[
 	if s.Client == nil || !s.Client.IsConnected() {
 		return core.WriteRejected, fmt.Errorf("cloud strategy (%s): %w", s.Profile, core.ErrConfigServerOffline)
 	}
+	if !s.Client.IsReadyForMutation() {
+		return core.WriteRejected, fmt.Errorf("cloud strategy (%s): %w", s.Profile, core.ErrConfigNotSynchronized)
+	}
 
 	cfg.GetLogger().Info("Cloud (%s): Pushing authoritative update request (expected version: %d)...", s.Profile, expectedVersion)
 	ackVer, epoch, err := s.Client.UpdateConfigMapWithOCCMeta(updates, expectedVersion)
@@ -294,6 +312,9 @@ func (s *CloudStrategy) DeleteKeysWithOutcome(cfg *core.Config, deletions map[st
 
 	if s.Client == nil || !s.Client.IsConnected() {
 		return core.WriteRejected, fmt.Errorf("cloud strategy (%s): %w", s.Profile, core.ErrConfigServerOffline)
+	}
+	if !s.Client.IsReadyForMutation() {
+		return core.WriteRejected, fmt.Errorf("cloud strategy (%s): %w", s.Profile, core.ErrConfigNotSynchronized)
 	}
 
 	cfg.GetLogger().Info("Cloud (%s): Pushing OCC key deletions to Server (expected version: %d)...", s.Profile, expectedVersion)
@@ -377,13 +398,13 @@ func syncCapabilitiesToLiveConfig(cfg *core.Config) {
 // the cold-path seed capabilities with server-provided LiveConfig sections, preserving nested
 // maps/slices against flat string overwrites while purging keys deleted on FULL_REFRESH.
 func hydrateCapabilitiesFromLiveConfig(cfg *core.Config, seedCaps map[string]interface{}) {
-	livePtr := cfg.LiveConfig.Load()
-	if livePtr == nil {
+	live := cfg.GetRuntimeSnapshot().Sections
+	if len(live) == 0 {
 		return
 	}
 	baseCfg := core.NewConfigWithCapabilities(seedCaps)
 	current := baseCfg.CapabilitiesSnapshot()
-	for section, kv := range *livePtr {
+	for section, kv := range live {
 		if section == "common" || section == "shared" || section == "local" {
 			continue
 		}

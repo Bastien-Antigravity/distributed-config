@@ -58,6 +58,8 @@ func (o WriteOutcome) String() string {
 var (
 	// ErrConfigServerOffline is returned when a distributed mutation cannot reach config-server.
 	ErrConfigServerOffline = errors.New("configuration server is offline")
+	// ErrConfigNotSynchronized is returned when a remote mutation is attempted before initial snapshot sync completes.
+	ErrConfigNotSynchronized = errors.New("configuration client connected but not yet synchronized")
 	// ErrStaleSnapshot is returned when a full snapshot carries an older revision within the same server epoch.
 	ErrStaleSnapshot = errors.New("stale configuration snapshot")
 	// ErrStaleUpdate is returned when a delta broadcast carries an older or duplicate revision.
@@ -272,7 +274,7 @@ func (c *Config) storeRuntimeLocked(sections map[string]map[string]string, epoch
 // GetRuntimeSnapshot returns a consistent detached snapshot of live sections, server epoch, and revision.
 func (c *Config) GetRuntimeSnapshot() RuntimeSnapshot {
 	if c == nil {
-		return RuntimeSnapshot{}
+		return RuntimeSnapshot{Sections: make(map[string]map[string]string)}
 	}
 	rt := c.runtime.Load()
 	livePtr := c.LiveConfig.Load()
@@ -283,7 +285,7 @@ func (c *Config) GetRuntimeSnapshot() RuntimeSnapshot {
 			Version:     rt.Version,
 		}
 	}
-	var sections map[string]map[string]string
+	sections := make(map[string]map[string]string)
 	if livePtr != nil {
 		sections = cloneSections(*livePtr)
 	}
@@ -339,54 +341,62 @@ func (c *Config) ResetRuntimeRevision() {
 
 // -----------------------------------------------------------------------------
 
-// commonField returns the static CommonConfig field corresponding to a "common" section key.
-func (c *Config) commonField(key string) string {
+// commonFieldLookup returns the static CommonConfig field and whether it is configured (non-empty).
+func (c *Config) commonFieldLookup(key string) (string, bool) {
 	switch key {
 	case "name":
-		return c.Common.Name
+		return c.Common.Name, c.Common.Name != ""
 	case "brain_id":
-		return c.Common.BrainID
+		return c.Common.BrainID, c.Common.BrainID != ""
 	case "public_ip":
-		return c.Common.PublicIP
+		return c.Common.PublicIP, c.Common.PublicIP != ""
 	case "public_key":
-		return c.Common.PublicKey
+		return c.Common.PublicKey, c.Common.PublicKey != ""
 	case "retry_base_ms":
-		return c.Common.RetryBaseMS
+		return c.Common.RetryBaseMS, c.Common.RetryBaseMS != ""
 	case "retry_max_sec":
-		return c.Common.RetryMaxSec
+		return c.Common.RetryMaxSec, c.Common.RetryMaxSec != ""
 	case "request_timeout_ms":
-		return c.Common.RequestTimeoutMS
+		return c.Common.RequestTimeoutMS, c.Common.RequestTimeoutMS != ""
 	case "tls_mode":
-		return c.Common.TLSMode
+		return c.Common.TLSMode, c.Common.TLSMode != ""
 	case "log_level":
-		return c.Common.LogLevel
+		return c.Common.LogLevel, c.Common.LogLevel != ""
 	case "wiretap_enabled":
-		return c.Common.WiretapEnabled
+		return c.Common.WiretapEnabled, c.Common.WiretapEnabled != ""
 	case "subject_prefix":
-		return c.Common.SubjectPrefix
+		return c.Common.SubjectPrefix, c.Common.SubjectPrefix != ""
 	default:
-		return ""
+		return "", false
 	}
+}
+
+// Lookup returns a value and explicit presence flag for (section, key) lock-free and allocation-free.
+// Distinguishes an existing empty value ("", true) from a missing key ("", false).
+// Checks live synchronized state first; for section "common", falls back to configured CommonConfig fields.
+func (c *Config) Lookup(section, key string) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	if live := c.currentSections(); live != nil {
+		if s, ok := live[section]; ok {
+			if val, ok := s[key]; ok {
+				return val, true
+			}
+		}
+	}
+	if section == "common" {
+		return c.commonFieldLookup(key)
+	}
+	return "", false
 }
 
 // Get returns a value from a specified section and key lock-free.
 // Checks live synchronized state first; for section "common", falls back to static CommonConfig fields.
 // Returns an empty string if not found.
 func (c *Config) Get(section, key string) string {
-	if c == nil {
-		return ""
-	}
-	if live := c.currentSections(); live != nil {
-		if s, ok := live[section]; ok {
-			if val, ok := s[key]; ok {
-				return val
-			}
-		}
-	}
-	if section == "common" {
-		return c.commonField(key)
-	}
-	return ""
+	val, _ := c.Lookup(section, key)
+	return val
 }
 
 // -----------------------------------------------------------------------------
@@ -544,11 +554,8 @@ func (c *Config) ApplyCommittedDeletion(deletions map[string][]string, epoch str
 // structurally sharing untouched immutable sections. Supports "__DELETED__" sentinel values.
 func (c *Config) PreviewSet(updates map[string]map[string]string) *map[string]map[string]string {
 	if updates == nil {
-		if cur := c.currentSections(); cur != nil {
-			cp := cur
-			return &cp
-		}
-		return c.LiveConfig.Load()
+		snap := c.GetRuntimeSnapshot().Sections
+		return &snap
 	}
 
 	newMap := previewSetFrom(c.currentSections(), updates)

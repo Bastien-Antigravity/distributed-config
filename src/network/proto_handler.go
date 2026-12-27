@@ -149,10 +149,12 @@ func (h *ConfigProtoHandler) HandleOutgoingWithRequestID(cmd pb.ConfigMsg_Cmd, p
 		if err != nil {
 			return nil, fmt.Errorf("json marshal error: %w", err)
 		}
-	} else if cmd == pb.ConfigMsg_PUT_SYNC && h.parentConfig != nil && h.parentConfig.LiveConfig.Load() != nil {
-		payloadBytes, err = json.Marshal(h.parentConfig.LiveConfig.Load())
-		if err != nil {
-			return nil, err
+	} else if cmd == pb.ConfigMsg_PUT_SYNC && h.parentConfig != nil {
+		if live := h.parentConfig.GetRuntimeSnapshot().Sections; len(live) > 0 {
+			payloadBytes, err = json.Marshal(live)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 

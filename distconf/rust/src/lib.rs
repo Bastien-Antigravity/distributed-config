@@ -268,6 +268,24 @@ impl DistConfig {
 
     // -----------------------------------------------------------------------------------------------
 
+    pub fn lookup(&self, section: &str, key: &str) -> Result<Option<String>, DistConfError> {
+        let section_c = to_cstring("section", section)?;
+        let key_c = to_cstring("key", key)?;
+        unsafe {
+            let res = (self.lib.get_fn)(self.handle, section_c.as_ptr(), key_c.as_ptr());
+            if res.is_null() {
+                let err = self.lib.last_error();
+                if err.code == DISTCONF_ERR_KEY_NOT_FOUND {
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+            Ok(Some(self.lib.take_c_string(res)))
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------------
+
     pub fn set(&self, section: &str, key: &str, value: &str) -> Result<(), DistConfError> {
         let section_c = to_cstring("section", section)?;
         let key_c = to_cstring("key", key)?;
@@ -513,8 +531,12 @@ mod tests {
         setup_isolated_config();
         let lib_path = get_lib_path();
         let cfg = DistConfig::new("standalone", &lib_path).unwrap();
+        assert_eq!(cfg.lookup("rust_test", "missing").unwrap(), None);
+        cfg.set("rust_test", "empty", "").expect("set empty failed");
+        assert_eq!(cfg.lookup("rust_test", "empty").unwrap(), Some(String::new()));
         cfg.set("rust_test", "key", "val").expect("set failed");
         assert_eq!(cfg.get("rust_test", "key"), "val");
+        assert_eq!(cfg.lookup("rust_test", "key").unwrap(), Some("val".to_string()));
         // Interior NUL must return Err(DISTCONF_ERR_INVALID_INPUT), never panic
         let nul_err = cfg.set("rust_test", "bad\0key", "val").unwrap_err();
         assert_eq!(nul_err.code, DISTCONF_ERR_INVALID_INPUT);

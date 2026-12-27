@@ -45,6 +45,30 @@ const (
 	reconnectWarnInterval = 30 * time.Second
 )
 
+// ClientState distinguishes transport connectivity from authoritative snapshot synchronization.
+type ClientState uint8
+
+const (
+	StateDisconnected ClientState = iota
+	StateConnected
+	StateSynchronized
+	StateClosing
+)
+
+// String returns the canonical string label for ClientState.
+func (s ClientState) String() string {
+	switch s {
+	case StateConnected:
+		return "CONNECTED"
+	case StateSynchronized:
+		return "SYNCHRONIZED"
+	case StateClosing:
+		return "CLOSING"
+	default:
+		return "DISCONNECTED"
+	}
+}
+
 // Client provides a multiplexed, single-reader interface to config-server.
 type Client struct {
 	// Transport & Wire Codec
@@ -59,6 +83,8 @@ type Client struct {
 	closeOnce           sync.Once
 	backoff             *Backoff
 	watching            atomic.Bool
+	synchronized        atomic.Bool
+	requireSync         atomic.Bool
 	refreshInFlight     atomic.Bool
 	wasConnected        atomic.Bool
 	lastReconnectWarnNs atomic.Int64
@@ -102,18 +128,37 @@ func NewDisconnectedClient(addr string, config *core.Config) *Client {
 		if config != nil {
 			config.GetLogger().Warning("Client: Sequence gap or epoch mismatch detected (expected %d, got %d). Triggering FullRefresh...", expected, received)
 		}
-		if !c.refreshInFlight.CompareAndSwap(false, true) {
-			return
-		}
-		go func() {
-			defer c.refreshInFlight.Store(false)
-			ctx, cancel := context.WithTimeout(context.Background(), c.effectiveTimeout())
-			defer cancel()
-			_, _ = c.FullRefreshContext(ctx)
-		}()
+		c.triggerFullRefresh()
 	})
 
 	return c
+}
+
+// triggerFullRefresh schedules a single-flight bounded FullRefresh in the background.
+func (c *Client) triggerFullRefresh() {
+	if c.isClosing() || !c.refreshInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		defer c.refreshInFlight.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), c.effectiveTimeout())
+		defer cancel()
+		_, _ = c.FullRefreshContext(ctx)
+	}()
+}
+
+func (c *Client) isClosing() bool {
+	if c.quit == nil {
+		return false
+	}
+	select {
+	case <-c.quit:
+		return true
+	default:
+		return false
+	}
 }
 
 // -----------------------------------------------------------------------------
@@ -157,6 +202,7 @@ func (c *Client) detachConn(conn *clientConn) {
 	c.mu.Lock()
 	if c.conn == conn {
 		c.conn = nil
+		c.synchronized.Store(false)
 	}
 	c.mu.Unlock()
 }
@@ -207,6 +253,7 @@ func (c *Client) connect() error {
 	}
 	oldConn := c.conn
 	c.conn = newConn
+	c.synchronized.Store(false)
 	c.wg.Add(1)
 	c.mu.Unlock()
 
@@ -267,7 +314,12 @@ func (c *Client) readLoop(conn *clientConn) {
 		}
 		if len(data) > 0 {
 			_ = c.Handler.handleIncoming(data, func(msg *pb.ConfigMsg, respErr error) {
-				c.router.deliver(conn, msg, respErr)
+				matched := c.router.deliver(conn, msg, respErr)
+				if !matched && msg != nil && msg.Command == pb.ConfigMsg_ACK && msg.RequestId != "" && c.requireSync.Load() {
+					// Late ACK arrived after caller timed out: resync authoritative server snapshot.
+					c.synchronized.Store(false)
+					c.triggerFullRefresh()
+				}
 			})
 		}
 	}
@@ -351,6 +403,7 @@ func (c *Client) Close() error {
 	c.mu.Lock()
 	active := c.conn
 	c.conn = nil
+	c.synchronized.Store(false)
 	c.mu.Unlock()
 
 	var closeErr error
@@ -377,6 +430,7 @@ func (c *Client) Watch() {
 	if !c.watching.CompareAndSwap(false, true) {
 		return
 	}
+	c.RequireSync()
 
 	c.wg.Add(1)
 	go func() {
@@ -422,13 +476,20 @@ func (c *Client) Watch() {
 			}
 
 			if err := c.connect(); err == nil {
-				attempt = 0
-
 				syncCtx, cancel := context.WithTimeout(context.Background(), c.effectiveTimeout())
 				_, syncErr := c.GetConfigContext(syncCtx)
 				cancel()
-				if syncErr != nil && c.Handler != nil && c.Handler.parentConfig != nil {
-					c.Handler.parentConfig.GetLogger().Warning("Client: Post-reconnect GET_SYNC failed: %v", syncErr)
+				if syncErr == nil {
+					attempt = 0
+				} else {
+					if c.Handler != nil && c.Handler.parentConfig != nil {
+						c.Handler.parentConfig.GetLogger().Warning("Client: Post-reconnect GET_SYNC failed (%v); closing unsynchronized connection for retry", syncErr)
+					}
+					if unsynced := c.currentConn(); unsynced != nil {
+						_ = unsynced.close()
+						c.detachConn(unsynced)
+					}
+					attempt++
 				}
 			} else {
 				attempt++
@@ -472,6 +533,14 @@ func (c *Client) request(ctx context.Context, cmd pb.ConfigMsg_Cmd, payload inte
 		return res.Message, nil
 	case <-ctx.Done():
 		c.router.remove(reqID)
+		if cmd == pb.ConfigMsg_PUT_SYNC || cmd == pb.ConfigMsg_DELETE_SYNC {
+			// Ambiguous write outcome: server may have committed while ACK was delayed/lost.
+			// Mark unsynchronized and, in managed sync mode, trigger single-flight FullRefresh.
+			c.synchronized.Store(false)
+			if c.requireSync.Load() {
+				c.triggerFullRefresh()
+			}
+		}
 		return nil, ctx.Err()
 	case <-conn.done:
 		c.router.remove(reqID)
@@ -516,6 +585,7 @@ func (c *Client) requestSyncContext(ctx context.Context, cmd pb.ConfigMsg_Cmd) (
 	if err != nil {
 		return nil, err
 	}
+	c.synchronized.Store(true)
 	return c.Handler.parentConfig, nil
 }
 
@@ -533,7 +603,8 @@ func (c *Client) GetVersion() uint64 {
 
 // UpdateConfig sends the entire current live configuration to the server.
 func (c *Client) UpdateConfig(cfg *core.Config) error {
-	return c.UpdateConfigMap(cfg.LiveConfig.Load())
+	snap := cfg.GetRuntimeSnapshot().Sections
+	return c.UpdateConfigMap(&snap)
 }
 
 // UpdateConfigMap sends a specific configuration map to the server and waits for ACK.
@@ -630,4 +701,39 @@ func (c *Client) DeleteKeysWithOCCContext(ctx context.Context, deletions map[str
 // IsConnected returns true if the client currently has an active socket connection.
 func (c *Client) IsConnected() bool {
 	return c.currentConn() != nil
+}
+
+// IsSynchronized returns true when the active connection has completed authoritative snapshot sync.
+func (c *Client) IsSynchronized() bool {
+	return c.currentConn() != nil && c.synchronized.Load()
+}
+
+// RequireSync enforces that remote mutations require an active synchronized snapshot.
+func (c *Client) RequireSync() {
+	c.requireSync.Store(true)
+}
+
+// IsReadyForMutation returns true when connected and (if sync is required) synchronized with server state.
+func (c *Client) IsReadyForMutation() bool {
+	if c.currentConn() == nil {
+		return false
+	}
+	if c.requireSync.Load() && !c.synchronized.Load() {
+		return false
+	}
+	return true
+}
+
+// State returns the explicit connection/synchronization lifecycle state.
+func (c *Client) State() ClientState {
+	if c.isClosing() {
+		return StateClosing
+	}
+	if c.currentConn() == nil {
+		return StateDisconnected
+	}
+	if c.synchronized.Load() {
+		return StateSynchronized
+	}
+	return StateConnected
 }

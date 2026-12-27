@@ -30,8 +30,8 @@ func GetChecked(handle uintptr, section, key string) (string, bool, error) {
 	}
 	defer ReleaseSession(session)
 
-	val := session.Config.Get(sanitizeString(section), sanitizeString(key))
-	return val, val != "", nil
+	val, found := session.Config.Lookup(sanitizeString(section), sanitizeString(key))
+	return val, found, nil
 }
 
 // -----------------------------------------------------------------------------

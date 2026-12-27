@@ -33,9 +33,9 @@ from os import getenv as osGetenv
 from os.path import abspath as osPathAbspath, dirname as osPathDirname, expanduser as osPathExpanduser, join as osPathJoin
 from platform import system as platformSystem
 from threading import Lock as threadingLock
-from typing import Any as typeAny, Callable as typeCallable, Dict as typeDict, List as typeList, Optional as typeOptional
+from typing import Any as typeAny, Callable as typeCallable, Dict as typeDict, List as typeList, Optional as typeOptional, Tuple as typeTuple
 
-from .errors import DISTCONF_ERR_GENERIC, DistConfError
+from .errors import DISTCONF_ERR_GENERIC, DISTCONF_ERR_KEY_NOT_FOUND, DistConfError
 
 # -----------------------------------------------------------------------------------------------
 
@@ -212,6 +212,17 @@ class DistConfig:
         if not ptr:
             return ""
         return self._take_c_string(ptr)
+
+    # -----------------------------------------------------------------------------------------------
+
+    def lookup(self, section: str, key: str) -> typeTuple[str, bool]:
+        ptr = self._lib.DistConf_Get(self._handle, section.encode("utf-8"), key.encode("utf-8"))
+        if not ptr:
+            code = self._lib.DistConf_GetLastErrorCode()
+            if code == DISTCONF_ERR_KEY_NOT_FOUND:
+                return "", False
+            self._raise_last_error()
+        return self._take_c_string(ptr), True
 
     # -----------------------------------------------------------------------------------------------
 

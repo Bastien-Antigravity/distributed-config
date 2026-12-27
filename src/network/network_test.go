@@ -15,14 +15,21 @@ package network
 // =============================================================================
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
+	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Bastien-Antigravity/distributed-config/src/core"
 	pb "github.com/Bastien-Antigravity/distributed-config/src/schemas"
+
+	safesocket "github.com/Bastien-Antigravity/safe-socket"
 
 	"google.golang.org/protobuf/proto"
 )
@@ -32,7 +39,7 @@ import (
 func TestNetworkProtoHandler(t *testing.T) {
 	config := &core.Config{}
 	emptyMap := make(map[string]map[string]string)
-	config.LiveConfig.Store(&emptyMap)
+	config.ReplaceLive(emptyMap)
 
 	handler := NewConfigHandler("TestHandler", config)
 
@@ -273,7 +280,7 @@ func TestNetworkProtoHandler(t *testing.T) {
 				"K2": "V2",
 			},
 		}
-		cfg.LiveConfig.Store(&initial)
+		cfg.ReplaceLive(initial)
 
 		// Delete K1 with sentinel
 		res := cfg.PreviewSet(map[string]map[string]string{
@@ -306,7 +313,7 @@ func TestNetworkProtoHandler(t *testing.T) {
 			"SEC_A": {"K1": "V1", "K2": "V2"},
 			"SEC_B": {"KB": "VB"},
 		}
-		cfg.LiveConfig.Store(&initial)
+		cfg.ReplaceLive(initial)
 
 		// Delete specific key
 		cfg.Delete(map[string][]string{"SEC_A": {"K1"}})
@@ -329,7 +336,7 @@ func TestNetworkProtoHandler(t *testing.T) {
 	t.Run("TestStaleBroadcastSyncRejected", func(t *testing.T) {
 		cfg := &core.Config{}
 		initial := make(map[string]map[string]string)
-		cfg.LiveConfig.Store(&initial)
+		cfg.ReplaceLive(initial)
 		h := NewConfigHandler("StaleBroadcastHandler", cfg)
 
 		// Apply version 5
@@ -369,7 +376,7 @@ func TestNetworkProtoHandler(t *testing.T) {
 	t.Run("TestDelayedFullRefreshRejected", func(t *testing.T) {
 		cfg := &core.Config{}
 		initial := make(map[string]map[string]string)
-		cfg.LiveConfig.Store(&initial)
+		cfg.ReplaceLive(initial)
 		h := NewConfigHandler("StaleSnapshotHandler", cfg)
 
 		// Apply delta broadcast at version 10
@@ -437,7 +444,7 @@ func TestNetworkProtoHandler(t *testing.T) {
 	t.Run("TestACKFollowedByBroadcastSyncTriggersCallbackOnce", func(t *testing.T) {
 		ackCfg := &core.Config{}
 		empty := make(map[string]map[string]string)
-		ackCfg.LiveConfig.Store(&empty)
+		ackCfg.ReplaceLive(empty)
 		h := NewConfigHandler("AckBroadcastHandler", ackCfg)
 
 		cbCount := 0
@@ -508,4 +515,148 @@ func TestDisconnectedClient_ReturnsError(t *testing.T) {
 
 	err = client.DeleteKeysWithOCC(map[string][]string{"S": {"K"}}, 0)
 	assertDisconnectedErr("DeleteKeysWithOCC", err)
+}
+
+// -----------------------------------------------------------------------------
+
+func TestClient_SyncStateWatchRetryAndAmbiguousWriteTimeoutResync(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("allocate ephemeral port failed: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+
+	serverSock, err := safesocket.CreateWithConfig("tcp-hello", addr, safesocket.SocketConfig{
+		Deadline: 5 * time.Second,
+	}, "server", false)
+	if err != nil {
+		t.Fatalf("create mock server failed: %v", err)
+	}
+	defer func() { _ = serverSock.Close() }()
+
+	var acceptCount atomic.Int32
+	var putCount atomic.Int32
+	var refreshCount atomic.Int32
+	serverReady := make(chan struct{})
+
+	go func() {
+		if err := serverSock.Listen(); err != nil {
+			return
+		}
+		close(serverReady)
+		for {
+			conn, aErr := serverSock.Accept()
+			if aErr != nil {
+				return
+			}
+			n := acceptCount.Add(1)
+			c := conn
+			go func(connIdx int32) {
+				defer func() { _ = c.Close() }()
+				for {
+					data, rErr := c.ReadMessage()
+					if rErr != nil {
+						return
+					}
+					msg := &pb.ConfigMsg{}
+					if err := proto.Unmarshal(data, msg); err != nil {
+						return
+					}
+					switch msg.Command {
+					case pb.ConfigMsg_GET_SYNC:
+						if connIdx == 1 {
+							// First connection: drop socket during initial GET_SYNC -> Watch must tear down & retry
+							return
+						}
+						payload, _ := json.Marshal(map[string]map[string]string{"app": {"mode": "synced-v1"}})
+						resp, _ := proto.Marshal(&pb.ConfigMsg{
+							Command:     pb.ConfigMsg_GET_SYNC,
+							Payload:     payload,
+							Version:     1,
+							ServerEpoch: "epoch-sync-test",
+							RequestId:   msg.RequestId,
+						})
+						_, _ = c.Write(resp)
+					case pb.ConfigMsg_PUT_SYNC:
+						putCount.Add(1)
+						// Simulate server committing v2 but ACK lost/delayed beyond client RPC timeout
+						time.Sleep(180 * time.Millisecond)
+					case pb.ConfigMsg_FULL_REFRESH:
+						refreshCount.Add(1)
+						payload, _ := json.Marshal(map[string]map[string]string{"app": {"mode": "committed-v2"}})
+						resp, _ := proto.Marshal(&pb.ConfigMsg{
+							Command:     pb.ConfigMsg_FULL_REFRESH,
+							Payload:     payload,
+							Version:     2,
+							ServerEpoch: "epoch-sync-test",
+							RequestId:   msg.RequestId,
+						})
+						_, _ = c.Write(resp)
+					}
+				}
+			}(n)
+		}
+	}()
+	<-serverReady
+
+	cfg := core.NewDefaultConfig()
+	cfg.Common.RetryBaseMS = "20"
+	cfg.Common.RetryMaxSec = "1"
+	cfg.Common.RequestTimeoutMS = "200"
+
+	client := NewDisconnectedClient(addr, cfg)
+	defer func() { _ = client.Close() }()
+
+	if client.State() != StateDisconnected {
+		t.Fatalf("expected StateDisconnected initially, got %s", client.State())
+	}
+
+	// Start Watch(): conn #1 fails GET_SYNC -> Watch closes unsynced conn and retries -> conn #2 reaches StateSynchronized
+	client.Watch()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if client.State() == StateSynchronized && cfg.Get("app", "mode") == "synced-v1" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if client.State() != StateSynchronized {
+		t.Fatalf("expected Watch() to reach StateSynchronized after retry, got %s (accepts=%d)", client.State(), acceptCount.Load())
+	}
+	if acceptCount.Load() < 2 {
+		t.Fatalf("expected at least 2 accepts after initial GET_SYNC failure, got %d", acceptCount.Load())
+	}
+
+	// Ambiguous write timeout: PUT_SYNC times out -> returns DeadlineExceeded, does NOT mutate local state,
+	// does NOT auto-retry PUT_SYNC, and triggers single-flight FullRefresh to converge to v2.
+	putCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	_, _, putErr := client.UpdateConfigMapWithOCCContext(putCtx, map[string]map[string]string{"app": {"mode": "committed-v2"}}, 1)
+	cancel()
+	if !errors.Is(putErr, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded on lost ACK, got %v", putErr)
+	}
+	if got := putCount.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 PUT_SYNC attempt (no automatic retry), got %d", got)
+	}
+
+	// Wait for background FullRefresh triggered by timeout to converge state to v2
+	convergeDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(convergeDeadline) {
+		if cfg.Get("app", "mode") == "committed-v2" && client.State() == StateSynchronized {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if cfg.Get("app", "mode") != "committed-v2" || cfg.GetVersion() != 2 || client.State() != StateSynchronized {
+		t.Fatalf("expected background FullRefresh to converge to v2/SYNCHRONIZED, got mode=%q ver=%d state=%s refreshes=%d",
+			cfg.Get("app", "mode"), cfg.GetVersion(), client.State(), refreshCount.Load())
+	}
+
+	_ = client.Close()
+	if client.State() != StateClosing {
+		t.Fatalf("expected StateClosing after Close(), got %s", client.State())
+	}
 }

@@ -68,13 +68,13 @@ func main() {
 func printConfig(config *distconf.Config) {
 	fmt.Println("\nCurrent Configuration:")
 
-	livePtr := config.LiveConfig.Load()
-	if livePtr == nil || len(*livePtr) == 0 {
+	live := config.GetRuntimeSnapshot().Sections
+	if len(live) == 0 {
 		fmt.Println("  (Empty)")
 		return
 	}
 
-	for section, kv := range *livePtr {
+	for section, kv := range live {
 		fmt.Printf("  [%s]\n", section)
 		for k, v := range kv {
 			fmt.Printf("    %s = %s\n", k, v)

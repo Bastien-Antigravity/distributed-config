@@ -1059,6 +1059,101 @@ capabilities:
 
 // -----------------------------------------------------------------------------
 
+func TestCloudStrategy_RejectsMutationsWhenConnectedButUnsynchronized(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("allocate ephemeral port failed: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+
+	serverSock, err := safesocket.CreateWithConfig("tcp-hello", addr, safesocket.SocketConfig{
+		Deadline: 5 * time.Second,
+	}, "server", false)
+	if err != nil {
+		t.Fatalf("create mock server failed: %v", err)
+	}
+	defer func() { _ = serverSock.Close() }()
+
+	serverReady := make(chan struct{})
+	go func() {
+		if err := serverSock.Listen(); err != nil {
+			return
+		}
+		close(serverReady)
+		conn, aErr := serverSock.Accept()
+		if aErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		for {
+			data, rErr := conn.ReadMessage()
+			if rErr != nil {
+				return
+			}
+			msg := &pb.ConfigMsg{}
+			if err := proto.Unmarshal(data, msg); err != nil {
+				return
+			}
+			if msg.Command == pb.ConfigMsg_GET_SYNC {
+				payload, _ := json.Marshal(map[string]map[string]string{"sec": {"k": "from-server"}})
+				resp, _ := proto.Marshal(&pb.ConfigMsg{
+					Command:     pb.ConfigMsg_GET_SYNC,
+					Payload:     payload,
+					Version:     1,
+					ServerEpoch: "epoch-cloud-sync",
+					RequestId:   msg.RequestId,
+				})
+				_, _ = conn.Write(resp)
+			}
+		}
+	}()
+	<-serverReady
+
+	cfg := core.NewDefaultConfig()
+	cfg.Logger = &strategyTestLogger{t: t}
+	client, err := network.NewClient(addr, cfg)
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	client.RequireSync()
+
+	strategy := &CloudStrategy{Profile: "production", ReadOnly: false, Client: client}
+	defer func() { _ = strategy.Close() }()
+
+	// Connected transport, but GET_SYNC has not completed yet -> StateConnected, mutations must be rejected!
+	if client.State() != network.StateConnected {
+		t.Fatalf("expected StateConnected before GET_SYNC, got %s", client.State())
+	}
+	outcome, setErr := strategy.SetWithOutcome(cfg, map[string]map[string]string{"sec": {"k": "premature"}}, 0)
+	if outcome != core.WriteRejected || !errors.Is(setErr, core.ErrConfigNotSynchronized) {
+		t.Fatalf("expected (WriteRejected, ErrConfigNotSynchronized), got (%s, %v)", outcome, setErr)
+	}
+	if got := cfg.Get("sec", "k"); got != "" {
+		t.Fatalf("premature mutation must not modify local state, got %q", got)
+	}
+
+	delOutcome, delErr := strategy.DeleteKeysWithOutcome(cfg, map[string][]string{"sec": {"k"}}, 0)
+	if delOutcome != core.WriteRejected || !errors.Is(delErr, core.ErrConfigNotSynchronized) {
+		t.Fatalf("expected DeleteKeysWithOutcome (WriteRejected, ErrConfigNotSynchronized), got (%s, %v)", delOutcome, delErr)
+	}
+
+	if syncErr := strategy.Sync(cfg); !errors.Is(syncErr, core.ErrConfigNotSynchronized) {
+		t.Fatalf("expected Sync to return ErrConfigNotSynchronized before initial snapshot, got %v", syncErr)
+	}
+
+	// Complete initial snapshot -> client transitions to StateSynchronized
+	if _, err := client.GetConfig(); err != nil {
+		t.Fatalf("GetConfig failed: %v", err)
+	}
+	if client.State() != network.StateSynchronized || !client.IsReadyForMutation() {
+		t.Fatalf("expected StateSynchronized and ready for mutation after GetConfig, got state=%s", client.State())
+	}
+}
+
+// -----------------------------------------------------------------------------
+
 type strategyTestLogger struct {
 	t *testing.T
 }

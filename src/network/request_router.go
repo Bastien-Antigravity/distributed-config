@@ -168,9 +168,9 @@ func responseMatchesLegacyCmd(reqCmd, respCmd pb.ConfigMsg_Cmd) bool {
 	}
 }
 
-func (r *requestRouter) deliver(conn *clientConn, msg *pb.ConfigMsg, err error) {
+func (r *requestRouter) deliver(conn *clientConn, msg *pb.ConfigMsg, err error) bool {
 	if msg == nil {
-		return
+		return false
 	}
 	if msg.RequestId != "" || msg.ServerEpoch != "" {
 		conn.correlated.Store(true)
@@ -189,13 +189,14 @@ func (r *requestRouter) deliver(conn *clientConn, msg *pb.ConfigMsg, err error) 
 			case req.ch <- requestResult{Message: msg, Err: err}:
 			default:
 			}
+			return true
 		}
-		return
+		return false
 	}
 
 	// Empty request_id from a correlation-capable server belongs exclusively to broadcasts.
 	if conn.correlated.Load() {
-		return
+		return false
 	}
 
 	// Legacy/mock-server fallback when server does not echo request_id or server_epoch.
@@ -220,5 +221,7 @@ func (r *requestRouter) deliver(conn *clientConn, msg *pb.ConfigMsg, err error) 
 		case matched.ch <- requestResult{Message: msg, Err: err}:
 		default:
 		}
+		return true
 	}
+	return false
 }
