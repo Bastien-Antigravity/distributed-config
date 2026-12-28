@@ -1,137 +1,76 @@
 package loader
 
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Configuration integrity validator ensuring required service capabilities
+// (config_server, log_server, etc.) are present and valid before service boot.
+//
+// DATA FLOW:
+// 1. Input: Populated *core.Config pointer.
+// 2. Logic: Enforces test and production IP isolation rules across capability maps.
+// 3. Output: Error if forbidden capability IP addresses are detected.
+//
+// KEY PARAMETERS:
+// - DOCKER_ENV: Allows Docker bridge/loopback IPs when set to "true".
+// =============================================================================
+
 import (
 	"fmt"
+	"os"
+	"strings"
 
 	"github.com/Bastien-Antigravity/distributed-config/src/core"
 )
 
-// ValidateCommonConfig checks if the minimal required configuration is present.
 // -----------------------------------------------------------------------------
 
-func ValidateCommonConfig(config *core.Config) error {
-	if config.Common.Name == "" {
-		return fmt.Errorf("missing required common config: NAME")
-	}
+var endpointIPKeys = []string{"ip", "grpc_ip", "rest_ip"}
 
-	// Assuming Config Server details are required for Distributed Mode
-	if config.Capabilities.ConfigServer == nil || config.Capabilities.ConfigServer.IP == "" || config.Capabilities.ConfigServer.Port == "" {
-		return fmt.Errorf("missing required config server details (CF_IP, CF_PORT) for distributed mode")
+func extractEndpointIP(capInterface interface{}, key string) (string, bool) {
+	switch m := capInterface.(type) {
+	case map[string]interface{}:
+		if ipRaw, exists := m[key]; exists {
+			if ip, ok := ipRaw.(string); ok {
+				return strings.TrimSpace(ip), true
+			}
+		}
+	case map[string]string:
+		if ip, exists := m[key]; exists {
+			return strings.TrimSpace(ip), true
+		}
 	}
-
-	return nil
+	return "", false
 }
 
-// CheckTestIPs ensures all defined IPs are 127.0.0.2
 // -----------------------------------------------------------------------------
 
 func CheckTestIPs(config *core.Config) error {
-	// Helper to check individual IP
-	check := func(name, ip string) error {
-		if ip != "" && ip != "127.0.0.2" {
-			return fmt.Errorf("test integrity failure: %s IP must be 127.0.0.2, got %s", name, ip)
-		}
-		return nil
-	}
-
-	caps := config.Capabilities
-	if caps.Logger != nil {
-		if err := check("logger", caps.Logger.IP); err != nil {
-			return err
+	for name, capInterface := range config.CapabilitiesSnapshot() {
+		for _, key := range endpointIPKeys {
+			if ip, ok := extractEndpointIP(capInterface, key); ok {
+				if ip != "" && ip != "127.0.0.2" && ip != "0.0.0.0" && ip != "::" {
+					return fmt.Errorf("test integrity failure: %s %s must be 127.0.0.2 in test mode, got %s", name, key, ip)
+				}
+			}
 		}
 	}
-	if caps.ConfigServer != nil {
-		if err := check("config_server", caps.ConfigServer.IP); err != nil {
-			return err
-		}
-	}
-	if caps.Notification != nil {
-		if err := check("notification", caps.Notification.IP); err != nil {
-			return err
-		}
-	}
-	if caps.Telebot != nil {
-		if err := check("telebot", caps.Telebot.IP); err != nil {
-			return err
-		}
-	}
-	if caps.Scheduler != nil {
-		if err := check("scheduler", caps.Scheduler.IP); err != nil {
-			return err
-		}
-	}
-	if caps.Monitoring != nil {
-		if err := check("monitoring", caps.Monitoring.IP); err != nil {
-			return err
-		}
-	}
-	if caps.Database != nil {
-		if err := check("database", caps.Database.IP); err != nil {
-			return err
-		}
-	}
-	if caps.Jupyter != nil {
-		if err := check("jupyter", caps.Jupyter.IP); err != nil {
-			return err
-		}
-	}
-
 	return nil
 }
 
-// CheckProductionIPs ensures NO IP is 127.0.0.2
+// CheckProductionIPs ensures NO IP is 127.0.0.2 in bare-metal/VPS production.
+// Inside Docker containers (DOCKER_ENV=true), 127.0.0.2 is allowed as the Docker-mode fallback IP.
 // -----------------------------------------------------------------------------
 
 func CheckProductionIPs(config *core.Config) error {
-	// Helper to check individual IP
-	check := func(name, ip string) error {
-		if ip == "127.0.0.2" {
-			return fmt.Errorf("production integrity failure: %s IP cannot be 127.0.0.2 (Test IP detected)", name)
-		}
+	if os.Getenv("DOCKER_ENV") == "true" {
 		return nil
 	}
-
-	caps := config.Capabilities
-	if caps.Logger != nil {
-		if err := check("logger", caps.Logger.IP); err != nil {
-			return err
+	for name, capInterface := range config.CapabilitiesSnapshot() {
+		for _, key := range endpointIPKeys {
+			if ip, ok := extractEndpointIP(capInterface, key); ok && ip == "127.0.0.2" {
+				return fmt.Errorf("production integrity failure: %s %s cannot be 127.0.0.2 (Test IP detected)", name, key)
+			}
 		}
 	}
-	if caps.ConfigServer != nil {
-		if err := check("config_server", caps.ConfigServer.IP); err != nil {
-			return err
-		}
-	}
-	if caps.Notification != nil {
-		if err := check("notification", caps.Notification.IP); err != nil {
-			return err
-		}
-	}
-	if caps.Telebot != nil {
-		if err := check("telebot", caps.Telebot.IP); err != nil {
-			return err
-		}
-	}
-	if caps.Scheduler != nil {
-		if err := check("scheduler", caps.Scheduler.IP); err != nil {
-			return err
-		}
-	}
-	if caps.Monitoring != nil {
-		if err := check("monitoring", caps.Monitoring.IP); err != nil {
-			return err
-		}
-	}
-	if caps.Database != nil {
-		if err := check("database", caps.Database.IP); err != nil {
-			return err
-		}
-	}
-	if caps.Jupyter != nil {
-		if err := check("jupyter", caps.Jupyter.IP); err != nil {
-			return err
-		}
-	}
-
 	return nil
 }

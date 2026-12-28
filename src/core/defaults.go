@@ -1,60 +1,62 @@
 package core
 
-import "github.com/Bastien-Antigravity/distributed-config/src/models"
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Instantiates an empty, initialized in-memory Config struct with coherent
+// ecosystem operational baselines and zero silent identity, IP, capability,
+// or port fallbacks (enforcing the Fail-Fast configuration contract).
+//
+// DATA FLOW:
+// 1. Input: None.
+// 2. Logic: Allocates immutable empty Capabilities, Local, and atomic RuntimeSnapshot
+//    structures with named transport-resilience, TLS, logging, and NATS baselines.
+// 3. Output: Empty baseline *Config ready for YAML loading, env expansion, and remote LiveConfig sync.
+//
+// KEY PARAMETERS:
+// - DefaultRetryBaseMS / DefaultRetryMaxSec: Reconnect exponential backoff bounds ("100" ms / "5" s).
+// - DefaultRequestTimeout / DefaultRequestTimeoutMS: Bounded RPC correlation timeout (5s / 5000 ms).
+// - DefaultTLSMode: Dual-mode auto-hello mTLS policy ("auto").
+// - DefaultLogLevel: Baseline canonical flexible-logger severity ("INFO").
+// - DefaultSubjectPrefix: Canonical NATS control/data-plane subject namespace ("bastien-antigravity").
+// =============================================================================
 
-// NewDefaultConfig returns a Config struct populated with default values.
-// This replaces the External String Template to keep data and defaults "merged".
+import (
+	"strconv"
+	"time"
+)
+
+// -----------------------------------------------------------------------------
+
+const (
+	DefaultRetryBaseMS    = "100"
+	DefaultRetryMaxSec    = "5"
+	DefaultRequestTimeout = 5 * time.Second
+	DefaultTLSMode        = "auto"
+	DefaultLogLevel       = "INFO"
+	DefaultSubjectPrefix  = "bastien-antigravity"
+)
+
+// DefaultRequestTimeoutMS is the millisecond string representation of DefaultRequestTimeout
+// stored in CommonConfig.RequestTimeoutMS for YAML, env, and LiveConfig parity.
+var DefaultRequestTimeoutMS = strconv.FormatInt(DefaultRequestTimeout.Milliseconds(), 10)
+
 // -----------------------------------------------------------------------------
 
 func NewDefaultConfig() *Config {
-	return &Config{
+	initialLive := make(map[string]map[string]string)
+	cfg := &Config{
 		Common: CommonConfig{
-			Name:  "common",
-			Reset: false,
+			RetryBaseMS:      DefaultRetryBaseMS,
+			RetryMaxSec:      DefaultRetryMaxSec,
+			RequestTimeoutMS: DefaultRequestTimeoutMS,
+			TLSMode:          DefaultTLSMode,
+			LogLevel:         DefaultLogLevel,
+			SubjectPrefix:    DefaultSubjectPrefix,
 		},
-		Capabilities: Capabilities{
-			Logger: &models.LoggerCapability{
-				IP:   "127.0.0.2",
-				Port: "9020",
-			},
-			ConfigServer: &models.ConfigServerCapability{
-				IP:      "127.0.0.2",
-				Port:    "1026",
-				Refresh: "300",
-			},
-			Notification: &models.NotificationCapability{
-				IP:   "127.0.0.2",
-				Port: "10080",
-			},
-			Telebot: &models.TelebotCapability{
-				Token:  "${TELEBOT_TOKEN}",
-				ChatID: "${TELEBOT_CHAT_ID}",
-				IP:     "127.0.0.2",
-				Port:   "31337",
-			},
-			Scheduler: &models.SchedulerCapability{
-				IP:   "127.0.0.2",
-				Port: "5001",
-			},
-			Monitoring: &models.MonitoringCapability{
-				IP:   "127.0.0.2",
-				Port: "5000",
-			},
-			Database: &models.DatabaseCapability{
-				IP:       "127.0.0.2",
-				Port:     "5123",
-				Endpoint: "http://db:5123",
-				SSLCert:  "false",
-				Backend:  "Database/backend.db",
-			},
-			FileSystem: &models.FileSystemCapability{
-				TempPath: "./fs_temp",
-				DataPath: "./fs_data",
-			},
-			Jupyter: &models.JupyterCapability{
-				IP:   "127.0.0.2",
-				Port: "8888",
-			},
-		},
+		Local: make(map[string]interface{}),
 	}
+	cfg.ReplaceCapabilities(make(map[string]interface{}))
+	cfg.storeRuntimeLocked(initialLive, "", 0)
+	cfg.SetLogger(nil)
+	return cfg
 }

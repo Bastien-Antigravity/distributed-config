@@ -1,14 +1,26 @@
 package strategies
 
-import (
-	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Standalone configuration strategy operating completely offline without
+// network dependencies, loading strictly from local YAML files and env vars.
+//
+// DATA FLOW:
+// 1. Input: Local YAML files and system environment variables.
+// 2. Logic: Merges local file contents into default config; sync is disabled.
+// 3. Output: Populated *core.Config instance without active network clients.
+//
+// KEY PARAMETERS:
+// - CONFIG_PATH: Optional environment override to local YAML path.
+// =============================================================================
 
+import (
 	"github.com/Bastien-Antigravity/distributed-config/src/core"
 	"github.com/Bastien-Antigravity/distributed-config/src/loader"
+	"github.com/Bastien-Antigravity/distributed-config/src/network"
 )
+
+// -----------------------------------------------------------------------------
 
 // StandaloneStrategy: Local YAML only. No Server.
 //
@@ -16,11 +28,11 @@ import (
 //   - Source: Generated Defaults -> File -> Environment Overrides.
 //   - Logic: Local file authoritative.
 //
-// 2. Mem Config:
+// 2. Live Config:
 //   - Behavior: Remains empty (No Server connection).
 //
 // 3. Persistence / Dump:
-//   - On Missing File: Generates a FULL functional config file with defaults.
+//   - On Missing File: Fails fast (never auto-generates skeleton files).
 //   - Sync: Disabled.
 // -----------------------------------------------------------------------------
 
@@ -33,28 +45,84 @@ func (s *StandaloneStrategy) Name() string { return "standalone" }
 // -----------------------------------------------------------------------------
 
 func (s *StandaloneStrategy) Load(cfg *core.Config) error {
-	fmt.Println("Strategy: Standalone")
+	cfg.GetLogger().Info("Strategy: Standalone")
 
-	// 1. Determine File Path (Exe Name)
-	exePath, err := os.Executable()
-	if err != nil {
+	// 1. Resolve Path (Exe name or config/ fallback)
+	fullPath := loader.ResolveConfigPath("standalone")
+
+	// 2. Load File (Fails fast if missing)
+	if err := loader.LoadConfigFromFile(cfg, fullPath); err != nil {
 		return err
 	}
-	exeName := filepath.Base(exePath)
-	baseName := strings.TrimSuffix(exeName, filepath.Ext(exeName))
-	yamlName := baseName + ".yaml"
-	fullPath := filepath.Join(filepath.Dir(exePath), yamlName)
 
-	// 2. Load File (Generates default if missing - standard loader behavior)
-	// For standalone, standard defaults (which might be the Test defaults currently) are used.
-	// If we want specific "Standalone" defaults different from "Test", we'd need a specific generator.
-	// For now, using standard loader.
-	return loader.LoadConfigFromFile(cfg, fullPath)
+	// 3. Env Load (Overrides NAME/capabilities if provided dynamically)
+	loader.LoadCommonFromEnv(cfg)
+
+	// 4. Validate unique IP:Port endpoints on the cold path
+	return cfg.ValidateUniquePorts()
 }
 
 // -----------------------------------------------------------------------------
 
 func (s *StandaloneStrategy) Sync(cfg *core.Config) error {
 	// No sync in standalone
+	return nil
+}
+
+// -----------------------------------------------------------------------------
+
+func (s *StandaloneStrategy) Set(cfg *core.Config, updates map[string]map[string]string) error {
+	_, err := s.SetWithOutcome(cfg, updates, 0)
+	return err
+}
+
+// -----------------------------------------------------------------------------
+
+func (s *StandaloneStrategy) SetWithOCC(cfg *core.Config, updates map[string]map[string]string, expectedVersion uint64) error {
+	_, err := s.SetWithOutcome(cfg, updates, expectedVersion)
+	return err
+}
+
+// -----------------------------------------------------------------------------
+
+func (s *StandaloneStrategy) SetWithOutcome(cfg *core.Config, updates map[string]map[string]string, expectedVersion uint64) (core.WriteOutcome, error) {
+	if err := cfg.ApplyLocalSetWithOCC(updates, expectedVersion, network.ErrVersionConflict); err != nil {
+		return core.WriteRejected, err
+	}
+	return core.WriteLocalOnly, nil
+}
+
+// -----------------------------------------------------------------------------
+
+func (s *StandaloneStrategy) DeleteKeys(cfg *core.Config, deletions map[string][]string) error {
+	_, err := s.DeleteKeysWithOutcome(cfg, deletions, 0)
+	return err
+}
+
+// -----------------------------------------------------------------------------
+
+func (s *StandaloneStrategy) DeleteKeysWithOCC(cfg *core.Config, deletions map[string][]string, expectedVersion uint64) error {
+	_, err := s.DeleteKeysWithOutcome(cfg, deletions, expectedVersion)
+	return err
+}
+
+// -----------------------------------------------------------------------------
+
+func (s *StandaloneStrategy) DeleteKeysWithOutcome(cfg *core.Config, deletions map[string][]string, expectedVersion uint64) (core.WriteOutcome, error) {
+	if err := cfg.ApplyLocalDeleteWithOCC(deletions, expectedVersion, network.ErrVersionConflict); err != nil {
+		return core.WriteRejected, err
+	}
+	return core.WriteLocalOnly, nil
+}
+
+// -----------------------------------------------------------------------------
+
+func (s *StandaloneStrategy) GetHandler() *network.ConfigProtoHandler {
+	return nil
+}
+
+// -----------------------------------------------------------------------------
+
+func (s *StandaloneStrategy) Close() error {
 	return nil
 }

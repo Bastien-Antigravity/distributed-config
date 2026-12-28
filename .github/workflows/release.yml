@@ -1,0 +1,146 @@
+# [FLEET-ARCHITECT] Fleet Polyglot Release
+# Sync-ID: 2026-12-26-GLOBAL-003
+name: Fleet Release
+
+on:
+  push:
+    tags: ['v*']
+
+env:
+  GOPRIVATE: 'github.com/Bastien-Antigravity/*'
+
+jobs:
+  build_artifacts:
+    name: Build Artifacts on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Tag & Polyglot Version Parity
+        shell: bash
+        run: |
+          if [ ! -f VERSION.txt ]; then
+            echo "ERROR: VERSION.txt is missing!" >&2
+            exit 1
+          fi
+          VERSION=$(tr -d '[:space:]' < VERSION.txt)
+          if [ -z "$VERSION" ]; then
+            echo "ERROR: VERSION.txt is empty!" >&2
+            exit 1
+          fi
+          EXPECTED_TAG="v${VERSION}"
+          if [ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]; then
+            echo "ERROR: Release tag '${GITHUB_REF_NAME}' does not match VERSION.txt ('${VERSION}', expected '${EXPECTED_TAG}')" >&2
+            exit 1
+          fi
+          if ! grep -Eq "^version[[:space:]]*=[[:space:]]*\"${VERSION}\"" distconf/python/pyproject.toml; then
+            echo "ERROR: distconf/python/pyproject.toml version does not match VERSION.txt (${VERSION})" >&2
+            exit 1
+          fi
+          if ! grep -Eq "^version[[:space:]]*=[[:space:]]*\"${VERSION}\"" distconf/rust/Cargo.toml; then
+            echo "ERROR: distconf/rust/Cargo.toml version does not match VERSION.txt (${VERSION})" >&2
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Release version verified across VERSION.txt, Python, and Rust: $VERSION (tag: $GITHUB_REF_NAME)"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.8'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Configure Private Go Module Access
+        shell: bash
+        env:
+          AUTH_TOKEN: ${{ secrets.FLEET_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          git config --global url."https://x-access-token:${AUTH_TOKEN}@github.com/Bastien-Antigravity/".insteadOf "https://github.com/Bastien-Antigravity/"
+          GOWORK=off go mod download
+          GOWORK=off go mod verify
+
+      - name: Build Shared Libraries & Verify C ABI v1
+        shell: bash
+        run: |
+          case "${{ runner.os }}" in
+            macOS)   LIB_EXT="dylib" ;;
+            Windows) LIB_EXT="dll" ;;
+            *)       LIB_EXT="so" ;;
+          esac
+          mkdir -p distconf/libdistconf
+          GOWORK=off go build -buildmode=c-shared -o "distconf/libdistconf/libdistconf.${LIB_EXT}" ./cmd/libdistconf
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            install_name_tool -id @rpath/libdistconf.dylib distconf/libdistconf/libdistconf.dylib
+          fi
+          test -f "distconf/libdistconf/libdistconf.${LIB_EXT}"
+          test -f "distconf/libdistconf/libdistconf.h"
+          grep -q "DISTCONF_ABI_VERSION 1" distconf/libdistconf/libdistconf.h
+          grep -q "DistConf_GetABIVersion" distconf/libdistconf/libdistconf.h
+          GOWORK=off go build ./...
+
+      - name: Package Python SDK
+        shell: bash
+        run: |
+          case "${{ runner.os }}" in
+            macOS)   LIB_EXT="dylib" ;;
+            Windows) LIB_EXT="dll" ;;
+            *)       LIB_EXT="so" ;;
+          esac
+          cp -f "distconf/libdistconf/libdistconf.${LIB_EXT}" distconf/python/distconf/
+          cp -f distconf/libdistconf/libdistconf.h distconf/python/distconf/
+          PLAT_TAG=$(python -c "import sysconfig; print(sysconfig.get_platform().replace('-', '_').replace('.', '_'))")
+          cd distconf/python
+          python -m pip install --upgrade pip build setuptools wheel
+          python -m build --wheel -C--build-option="--plat-name=${PLAT_TAG}"
+
+      - name: Run Unit & Polyglot Smoke Tests
+        shell: bash
+        run: |
+          GOWORK=off go test -count=1 ./...
+          cargo check --manifest-path distconf/rust/Cargo.toml --all-targets --locked
+          python -m pip install --force-reinstall distconf/python/dist/*.whl
+          python -c "from distconf import DISTCONF_ABI_VERSION, DistConfig; assert DISTCONF_ABI_VERSION == 1; print('distconf import smoke OK')"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifacts-${{ matrix.os }}
+          path: |
+            distconf/python/dist/*.whl
+            distconf/libdistconf/*.so
+            distconf/libdistconf/*.dll
+            distconf/libdistconf/*.dylib
+            distconf/libdistconf/libdistconf.h
+
+  release:
+    name: Create GitHub Release
+    needs: build_artifacts
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/**/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

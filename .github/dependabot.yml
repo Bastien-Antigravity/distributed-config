@@ -1,0 +1,27 @@
+# [FLEET-ARCHITECT] Standardized Polyglot Dependabot
+# Sync-ID: 2026-12-24-GLOBAL-002
+version: 2
+updates:
+  - package-ecosystem: "gomod"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    ignore:
+      - dependency-name: "go"
+      - dependency-name: "toolchain"
+      - dependency-name: "github.com/Bastien-Antigravity/*"
+
+  - package-ecosystem: "pip"
+    directory: "/distconf/python"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "cargo"
+    directory: "/distconf/rust"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"

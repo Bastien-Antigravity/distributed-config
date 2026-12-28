@@ -1,0 +1,14 @@
+# [FLEET-ARCHITECT] Continuous Integration
+# Sync-ID: 2026-12-21-GLOBAL-002
+name: Fleet CI
+on:
+  push:
+    branches: [ develop, main ]
+  pull_request:
+    branches: [ develop, main ]
+  workflow_dispatch:
+
+jobs:
+  fleet-ci:
+    uses: Bastien-Antigravity/fleet-operation-brain/.github/workflows/master-ci.yml@develop
+    secrets: inherit
